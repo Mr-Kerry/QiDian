@@ -1,0 +1,135 @@
+{
+  "name": "qidian",
+  "productName": "QiDian",
+  "version": "1.0.0",
+  "description": "启点 QiDian：极简快捷启动器，兼容启点插件格式（文件夹 / .upx / .zip / .asar）",
+  "main": "src/main/main.js",
+  "author": "QiDian",
+  "license": "MIT",
+  "scripts": {
+    "start": "node scripts/run.js",
+    "dev": "node scripts/run.js --dev",
+    "self-test": "node scripts/run.js --self-test",
+    "native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-native.ps1",
+    "build": "node scripts/build.js --win --x64",
+    "pack": "node scripts/build.js --win dir --x64"
+  },
+  "dependencies": {
+    "@electron/asar": "^3.4.1",
+    "adm-zip": "^0.5.16",
+    "pinyin-pro": "^3.29.5"
+  },
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.yg.qidian",
+    "productName": "QiDian",
+    "copyright": "QiDian",
+    "asar": true,
+    "npmRebuild": false,
+    "compression": "maximum",
+    "electronLanguages": [
+      "zh-CN"
+    ],
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!**/*.map",
+      "!**/.scratch/**"
+    ],
+    "extraResources": [
+      {
+        "from": "assets",
+        "to": "assets"
+      },
+      {
+        "from": "plugins/screenshot",
+        "to": "plugins-seed/screenshot"
+      },
+      {
+        "from": "optional-plugins",
+        "to": "optional-plugins"
+      },
+      {
+        "from": "vendor/rapidocr",
+        "to": "rapidocr"
+      },
+      {
+        "from": "native/overlay/overlay.exe",
+        "to": "native/overlay.exe"
+      },
+      {
+        "from": "native/overlay/icons",
+        "to": "native/icons"
+      },
+      {
+        "from": "native/pin-window/pin-window.exe",
+        "to": "native/pin-window.exe"
+      },
+      {
+        "from": "native/longshot/longshot.exe",
+        "to": "native/longshot.exe"
+      },
+      {
+        "from": "native/focus/focus.exe",
+        "to": "native/focus.exe"
+      },
+      {
+        "from": "native/applist/applist.exe",
+        "to": "native/applist.exe"
+      }
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "QiDian-${version}-portable.exe",
+      "requestExecutionLevel": "user"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "启点",
+      "uninstallDisplayName": "启点 QiDian",
+      "deleteAppDataOnUninstall": true,
+      "artifactName": "QiDian-Setup-${version}.exe",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052"
+    }
+  }
+}

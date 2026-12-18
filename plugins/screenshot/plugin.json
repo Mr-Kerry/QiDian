@@ -1,0 +1,26 @@
+{
+  "name": "screenshot",
+  "pluginName": "截图 OCR",
+  "description": "启点截图：窗口/元素高亮框选、矩形/椭圆/直线/箭头/画笔/荧光笔/文字/马赛克/模糊/序号标注、放大镜取色、原位钉图、离线 OCR 识字",
+  "version": "3.3.1",
+  "startHidden": true,
+  "author": "启点",
+  "homepage": "https://github.com/",
+  "logo": "logo.png",
+  "main": "index.html",
+  "preload": "preload.js",
+  "features": [
+    {
+      "code": "snip",
+      "explain": "框选截图，支持标注、钉图与离线 OCR",
+      "cmds": [
+        "截图",
+        "截屏",
+        "snip",
+        "screenshot",
+        "F1"
+      ]
+    }
+  ],
+  "frame": false
+}

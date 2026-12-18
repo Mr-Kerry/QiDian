@@ -1,0 +1,103 @@
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  color-scheme: dark;
+  background: #14171e;
+  color: #eef2f8;
+  font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+body { display: flex; flex-direction: column; }
+header {
+  flex: none;
+  height: 58px;
+  padding: 0 16px 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.075);
+  background: rgba(255, 255, 255, 0.015);
+}
+h1 { margin: 0; font-size: 15.5px; font-weight: 600; letter-spacing: 0.01em; }
+#meta { display: block; margin-top: 2px; color: #7f8ba1; font-size: 11px; }
+button {
+  height: 31px;
+  padding: 0 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.045);
+  color: #cbd5e1;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+button:hover { background: rgba(255, 255, 255, 0.095); color: #ffffff; }
+button:disabled { opacity: 0.42; cursor: default; }
+button.primary {
+  border-color: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(180deg, #4b8bff 0%, #2563eb 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+button.primary:hover { background: linear-gradient(180deg, #5c97ff 0%, #3170f5 100%); }
+button.icon { width: 30px; height: 30px; padding: 0; border: 0; background: transparent; color: #8492a6; font-size: 20px; }
+button.icon:hover { background: rgba(248, 113, 113, 0.12); color: #f87171; }
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+section { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.preview { border-right: 1px solid rgba(255, 255, 255, 0.075); background: #101319; }
+.label {
+  flex: none;
+  height: 36px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.065);
+  color: #7f8ba1;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.image-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: #101319;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+#image { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08); }
+#text {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 18px;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: #e2e8f0;
+  font: 13.5px/1.75 "Segoe UI Variable Text", "Microsoft YaHei UI", "Cascadia Mono", Consolas, sans-serif;
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+#text::placeholder { color: #5c687c; }
+footer {
+  flex: none;
+  height: 52px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.075);
+  background: rgba(255, 255, 255, 0.015);
+  color: #7f8ba1;
+  font-size: 11px;
+}
+footer span { margin-right: auto; }

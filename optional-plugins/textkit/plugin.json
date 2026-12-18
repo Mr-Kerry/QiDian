@@ -1,0 +1,21 @@
+{
+  "name": "textkit",
+  "pluginName": "文本工具箱",
+  "description": "JSON 格式化、Base64 / URL 编解码、时间戳、哈希与文本统计，纯本地运行",
+  "version": "1.0.0",
+  "author": "启点",
+  "homepage": "https://github.com/",
+  "logo": "logo.png",
+  "main": "index.html",
+  "preload": "preload.js",
+  "features": [
+    { "code": "json", "explain": "JSON 格式化 / 压缩 / 校验", "cmds": ["JSON", "json格式化", "格式化json", "json压缩"] },
+    { "code": "base64", "explain": "Base64 编码 / 解码（UTF-8 安全）", "cmds": ["Base64", "base64编码", "base64解码", "b64"] },
+    { "code": "url", "explain": "URL 编码 / 解码", "cmds": ["URL编码", "urlencode", "url解码", "urldecode"] },
+    { "code": "timestamp", "explain": "Unix 时间戳与日期互转", "cmds": ["时间戳", "timestamp", "unix时间", "日期转换"] },
+    { "code": "hash", "explain": "MD5 / SHA-1 / SHA-256 / SHA-512 哈希", "cmds": ["哈希", "hash", "md5", "sha256"] },
+    { "code": "case", "explain": "大小写、驼峰、下划线命名转换", "cmds": ["大小写", "case", "驼峰", "下划线"] },
+    { "code": "count", "explain": "字符 / 单词 / 行数 / 字节统计", "cmds": ["字数统计", "统计字符", "count"] }
+  ]
+}
+

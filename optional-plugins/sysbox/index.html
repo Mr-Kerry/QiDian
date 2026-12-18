@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>系统工具箱</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="head">
+      <img class="logo" src="logo.png" alt="" />
+      <div class="head-main">
+        <h1>系统工具箱</h1>
+        <p>常用 Windows 操作，一键直达</p>
+      </div>
+      <span class="badge">Windows</span>
+    </header>
+
+    <div class="grid" id="grid"></div>
+
+    <section class="output hidden" id="outputBox">
+      <div class="output-head">
+        <span>运行结果</span>
+        <button class="mini" id="copyBtn">复制</button>
+        <button class="mini" id="closeOutput">关闭</button>
+      </div>
+      <pre id="output"></pre>
+    </section>
+
+    <footer class="foot">
+      <span id="status">就绪 · 选择一项操作</span>
+      <span class="tip">部分操作需要管理员权限</span>
+    </footer>
+  </div>
+  <script src="index.js"></script>
+</body>
+</html>

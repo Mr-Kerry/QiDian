@@ -1,0 +1,22 @@
+{
+  "name": "sysbox",
+  "pluginName": "系统工具箱",
+  "description": "锁屏、任务管理器、回收站、系统设置、hosts、IP 与剪贴板等常用系统操作",
+  "version": "1.0.0",
+  "author": "启点",
+  "logo": "logo.png",
+  "main": "index.html",
+  "preload": "preload.js",
+  "features": [
+    { "code": "lock", "explain": "立即锁定屏幕", "cmds": ["锁屏", "锁定", "lock screen"] },
+    { "code": "taskmgr", "explain": "打开任务管理器", "cmds": ["任务管理器", "taskmgr", "进程"] },
+    { "code": "recycle", "explain": "打开回收站", "cmds": ["回收站", "recycle bin"] },
+    { "code": "control", "explain": "打开控制面板", "cmds": ["控制面板", "control panel"] },
+    { "code": "settings", "explain": "打开 Windows 设置", "cmds": ["系统设置", "windows设置", "settings"] },
+    { "code": "network", "explain": "打开网络设置", "cmds": ["网络设置", "wifi", "网络"] },
+    { "code": "hosts", "explain": "用记事本编辑 hosts 文件", "cmds": ["hosts", "hosts文件", "hosts编辑"] },
+    { "code": "ip", "explain": "查看本机 IP 配置", "cmds": ["IP", "ip地址", "ipconfig", "本机IP"] },
+    { "code": "clipboard", "explain": "清空剪贴板", "cmds": ["清空剪贴板", "clear clipboard"] }
+  ]
+}
+

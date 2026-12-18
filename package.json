@@ -110,7 +110,7 @@
       ]
     },
     "portable": {
-      "artifactName": "QiDian-${version}-portable.exe",
+      "artifactName": "QiDian-Portable-${version}-${arch}.exe",
       "requestExecutionLevel": "user"
     },
     "nsis": {
@@ -123,7 +123,7 @@
       "shortcutName": "启点",
       "uninstallDisplayName": "启点 QiDian",
       "deleteAppDataOnUninstall": true,
-      "artifactName": "QiDian-Setup-${version}.exe",
+      "artifactName": "QiDian-Setup-${version}-${arch}.exe",
       "installerIcon": "assets/icon.ico",
       "uninstallerIcon": "assets/icon.ico",
       "installerLanguages": [

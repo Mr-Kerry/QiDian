@@ -12,7 +12,11 @@
 
 ## 上手使用
 
-使用安装版时运行 `QiDian-Setup-1.0.0.exe`。便携版可直接运行 `QiDian-1.0.0-portable.exe`。如果下载的是源码包，请看[从源码运行](#从源码运行)。
+[下载安装版](https://github.com/Mr-Kerry/QiDian/releases/download/v1.0.0/QiDian-Setup-1.0.0-x64.exe) · [下载便携版](https://github.com/Mr-Kerry/QiDian/releases/download/v1.0.0/QiDian-Portable-1.0.0-x64.exe) · [版本说明与校验值](https://github.com/Mr-Kerry/QiDian/releases/tag/v1.0.0)
+
+两个版本均适用于 Windows x64（Intel / AMD）。安装版按向导安装，便携版下载后直接运行。更新前请先从系统托盘退出旧版。程序未做代码签名，Windows 可能提示发布者未知。
+
+如果下载的是源码包，请看[从源码运行](#从源码运行)。
 
 启动后，启点常驻系统托盘。以下操作使用默认快捷键。
 
@@ -92,7 +96,7 @@ npm start
 | `npm run pack` | 生成可直接运行的 `dist/win-unpacked/` |
 | `npm run build` | 生成 Windows x64 安装版、便携版及免安装目录 |
 
-重新编译原生程序需要 Visual Studio 2022 Build Tools 的「使用 C++ 的桌面开发」工作负载和 Windows SDK。具体步骤见 [Windows 开发与打包说明](docs/WIN10开发打包说明.md)。
+重新编译原生程序需要 Visual Studio 2022 Build Tools 的「使用 C++ 的桌面开发」工作负载和 Windows SDK。只修改界面或 JavaScript 时可直接打包。
 
 ### 代码导航
 

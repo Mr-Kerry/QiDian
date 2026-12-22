@@ -55,6 +55,9 @@ const state = {
   showBoxes: true,
   topmost: false,
   activeBox: -1,
+  ocrReqId: 0,
+  capturing: false,
+  tableRows: null,
 };
 
 // ------------------------------------------------------------------ 文本处理（智能中英文断行合并）
@@ -160,6 +163,11 @@ function refreshButtons() {
   els.exportCsv.disabled = !hasTable || state.loading;
   els.retry.classList.toggle('spinning', state.loading);
   els.retry.disabled = !state.dataURL || state.loading;
+  els.choose.disabled = state.loading;
+  els.grab.disabled = state.loading;
+  els.pasteImg.disabled = state.loading;
+  els.rotateBtn.disabled = !state.dataURL || state.loading;
+  els.ignore.setAttribute('aria-checked', String(!!state.noWrap));
   els.toggleBoxes.classList.toggle('active', state.showBoxes);
   els.boxLayer.classList.toggle('hidden-boxes', !state.showBoxes);
 }
@@ -225,11 +233,19 @@ function resetResult() {
   state.error = '';
   state.activeBox = -1;
   state.noWrap = false;
+  state.tableRows = null;
   els.ignore.classList.remove('on');
+  els.ignore.setAttribute('aria-checked', 'false');
   els.table.innerHTML = '';
 }
 
 function applyData(data) {
+  if (data && data.captureLoading) {
+    // 仅响应当前在途的「屏幕截图」loading 推送，不递增 ocrReqId，避免把随后的 invoke 最终结果丢弃
+    if (!state.capturing) return;
+  } else {
+    state.ocrReqId += 1;
+  }
   const incomingURL = String(data.dataURL || '');
   const sameImage = incomingURL && incomingURL === state.dataURL;
   if (incomingURL) state.dataURL = incomingURL;
@@ -240,6 +256,7 @@ function applyData(data) {
   state.ms = Number(data.ms) || 0;
   state.error = data.error ? String(data.error) : '';
   state.activeBox = -1;
+  state.tableRows = null;
   els.table.innerHTML = '';
   if (state.tab === 'table' && !state.loading) buildTable(false);
   render();
@@ -248,6 +265,7 @@ function applyData(data) {
 window.ocr.onData(applyData);
 
 async function applyImage(dataURL) {
+  state.ocrReqId += 1;
   state.dataURL = dataURL;
   state.loading = false;
   resetResult();
@@ -256,18 +274,21 @@ async function applyImage(dataURL) {
 }
 
 async function rerun() {
-  if (!state.dataURL) return;
+  if (!state.dataURL || state.loading) return;
+  const reqId = ++state.ocrReqId;
   state.loading = true;
   state.error = '';
   render();
   try {
     const res = await window.ocr.rerun(state.dataURL);
+    if (reqId !== state.ocrReqId) return;
     if (res && res.ok) {
       state.text = String(res.text || '');
       state.lines = Array.isArray(res.lines) ? res.lines : [];
       state.ms = Number(res.ms) || 0;
       state.error = '';
       state.activeBox = -1;
+      state.tableRows = null;
       els.table.innerHTML = '';
       if (state.tab === 'table') buildTable(false);
     } else if (res && res.error) {
@@ -275,9 +296,11 @@ async function rerun() {
       showToast(res.error);
     }
   } catch (err) {
+    if (reqId !== state.ocrReqId) return;
     state.error = '识别失败';
     showToast('识别失败');
   }
+  if (reqId !== state.ocrReqId) return;
   state.loading = false;
   render();
 }
@@ -495,6 +518,17 @@ els.rotateBtn.addEventListener('click', () => rotateImageCW());
 
 // ------------------------------------------------------------------ 可拖拽分栏
 
+let splitRatio = 0.48;
+function clampSplitRatio(desired) {
+  const rect = els.workspace.getBoundingClientRect();
+  const w = Math.max(1, rect.width);
+  const minLeft = 260;
+  const minRight = 320;
+  const maxRatio = Math.max(0.28, Math.min(0.72, (w - minRight - 4) / w));
+  const minRatio = Math.min(maxRatio, Math.max(0.28, minLeft / w));
+  return Math.min(maxRatio, Math.max(minRatio, desired));
+}
+
 let splitDragging = false;
 els.splitter.addEventListener('mousedown', (event) => {
   if (event.button !== 0) return;
@@ -506,8 +540,8 @@ els.splitter.addEventListener('mousedown', (event) => {
 window.addEventListener('mousemove', (event) => {
   if (!splitDragging) return;
   const rect = els.workspace.getBoundingClientRect();
-  const ratio = Math.min(0.72, Math.max(0.28, (event.clientX - rect.left) / Math.max(1, rect.width)));
-  els.inputPane.style.flexBasis = `${(ratio * 100).toFixed(2)}%`;
+  splitRatio = clampSplitRatio((event.clientX - rect.left) / Math.max(1, rect.width));
+  els.inputPane.style.flexBasis = `${(splitRatio * 100).toFixed(2)}%`;
   if (!view.userZoomed) fitView();
   else { clampView(); applyView(); }
 });
@@ -518,17 +552,41 @@ window.addEventListener('mouseup', () => {
   document.body.style.cursor = '';
 });
 els.splitter.addEventListener('dblclick', () => {
-  els.inputPane.style.flexBasis = '48%';
+  splitRatio = clampSplitRatio(0.48);
+  els.inputPane.style.flexBasis = `${(splitRatio * 100).toFixed(2)}%`;
   if (!view.userZoomed) fitView();
 });
 
 window.addEventListener('resize', () => {
+  splitRatio = clampSplitRatio(splitRatio);
+  els.inputPane.style.flexBasis = `${(splitRatio * 100).toFixed(2)}%`;
   if (!view.userZoomed) fitView();
 });
 
 // ------------------------------------------------------------------ 智能表格重建（中心对齐行聚类 + 区间投影列聚类）
 
-function buildTableRowsFromLines() {
+function renderTableFromRows(rows) {
+  els.table.innerHTML = '';
+  if (!Array.isArray(rows) || !rows.length) return false;
+  const frag = document.createDocumentFragment();
+  rows.forEach((cells, rowIdx) => {
+    const tr = document.createElement('tr');
+    cells.forEach((value, colIdx) => {
+      const td = document.createElement('td');
+      td.contentEditable = 'true';
+      td.spellcheck = false;
+      td.dataset.row = String(rowIdx);
+      td.dataset.col = String(colIdx);
+      td.textContent = value;
+      tr.appendChild(td);
+    });
+    frag.appendChild(tr);
+  });
+  els.table.appendChild(frag);
+  return true;
+}
+
+function computeTableRowsFromLines() {
   const blocks = state.lines
     .map((line) => ({
       text: String(line.text || '').trim(),
@@ -538,7 +596,7 @@ function buildTableRowsFromLines() {
       h: Number(line.h) || 16,
     }))
     .filter((block) => block.text);
-  if (!blocks.length) return false;
+  if (!blocks.length) return [];
 
   const heights = blocks.map((b) => b.h).sort((a, b) => a - b);
   const lineH = Math.max(8, heights[Math.floor(heights.length / 2)] || 16);
@@ -576,17 +634,27 @@ function buildTableRowsFromLines() {
     row.cells = merged;
   }
 
-  // 3) 水平区间投影聚类列：同时兼容左对齐、居中对齐与右对齐数字列
-  const allCells = [];
-  for (const row of rows) {
+  // 3) 水平区间投影聚类列：优先用多列行中的普通单元格定义列边界，避免跨列宽标题把多列粘连成一列
+  const multiRows = rows.filter((r) => r.cells.length > 1);
+  const sourceRows = multiRows.length ? multiRows : rows;
+  const minX = Math.min(...rows.flatMap((r) => r.cells.map((c) => c.x)));
+  const maxX = Math.max(...rows.flatMap((r) => r.cells.map((c) => c.x + Math.max(4, c.w))));
+  const tableWidth = Math.max(1, maxX - minX);
+  let seedCells = [];
+  for (const row of sourceRows) {
     for (const cell of row.cells) {
-      allCells.push({ left: cell.x, right: cell.x + Math.max(4, cell.w) });
+      const w = Math.max(4, cell.w);
+      seedCells.push({ left: cell.x, right: cell.x + w, width: w });
     }
   }
-  allCells.sort((a, b) => a.left - b.left || a.right - b.right);
+  if (multiRows.length) {
+    const nonSpanning = seedCells.filter((s) => s.width <= tableWidth * 0.65);
+    if (nonSpanning.length) seedCells = nonSpanning;
+  }
+  seedCells.sort((a, b) => a.left - b.left || a.right - b.right);
   const colGap = Math.max(6, lineH * 0.45);
   const columns = [];
-  for (const span of allCells) {
+  for (const span of seedCells) {
     const last = columns[columns.length - 1];
     if (last && span.left <= last.right + colGap) {
       last.right = Math.max(last.right, span.right);
@@ -595,20 +663,24 @@ function buildTableRowsFromLines() {
       columns.push({ left: span.left, right: span.right, center: (span.left + span.right) / 2 });
     }
   }
+  if (!columns.length) return [];
 
-  // 4) 每格落入水平重叠最大（或中心最近）的列，并支持单元格直接编辑
-  let rendered = 0;
+  // 4) 每格落入水平重叠最大（或左边界/中心最近）的列
+  const out = [];
   for (const row of rows) {
     const cells = new Array(columns.length).fill('');
     for (const cell of row.cells) {
       const cLeft = cell.x;
       const cRight = cell.x + Math.max(4, cell.w);
       const cMid = (cLeft + cRight) / 2;
+      const spansMultiple = columns.filter((col) => Math.min(cRight, col.right) - Math.max(cLeft, col.left) > 0).length > 1;
       let best = 0;
       let bestScore = -Infinity;
       for (let i = 0; i < columns.length; i += 1) {
         const overlap = Math.max(0, Math.min(cRight, columns[i].right) - Math.max(cLeft, columns[i].left));
-        const score = overlap > 0 ? overlap * 1000 - Math.abs(columns[i].center - cMid) : -Math.abs(columns[i].center - cMid);
+        const score = spansMultiple
+          ? (overlap > 0 ? -Math.abs(columns[i].left - cLeft) : -1e6 - Math.abs(columns[i].left - cLeft))
+          : (overlap > 0 ? overlap * 1000 - Math.abs(columns[i].center - cMid) : -Math.abs(columns[i].center - cMid));
         if (score > bestScore) {
           bestScore = score;
           best = i;
@@ -616,57 +688,51 @@ function buildTableRowsFromLines() {
       }
       cells[best] = cells[best] ? `${cells[best]} ${cell.text}` : cell.text;
     }
-    if (!cells.some((v) => v)) continue;
-    const tr = document.createElement('tr');
-    for (const value of cells) {
-      const td = document.createElement('td');
-      td.contentEditable = 'true';
-      td.spellcheck = false;
-      td.textContent = value;
-      tr.appendChild(td);
-    }
-    els.table.appendChild(tr);
-    rendered += 1;
+    if (cells.some((v) => v)) out.push(cells);
   }
-  return rendered > 0;
+  return out;
 }
 
-function buildTableRowsFromText() {
+function computeTableRowsFromText() {
   const rows = displayText().split(/\r?\n/).filter((line) => line.trim());
-  if (!rows.length) return false;
+  if (!rows.length) return [];
   const parsed = rows.map((line) => {
     const cols = line.split(/\t| {2,}/).map((v) => v.trim()).filter(Boolean);
     return cols.length ? cols : [line];
   });
   const maxCols = Math.max(...parsed.map((r) => r.length));
-  for (const cols of parsed) {
-    const tr = document.createElement('tr');
-    for (let i = 0; i < maxCols; i += 1) {
-      const td = document.createElement('td');
-      td.contentEditable = 'true';
-      td.spellcheck = false;
-      td.textContent = cols[i] || '';
-      tr.appendChild(td);
-    }
-    els.table.appendChild(tr);
-  }
-  return true;
+  return parsed.map((cols) => Array.from({ length: maxCols }, (_, i) => cols[i] || ''));
 }
 
 function buildTable(shouldRender = true) {
-  els.table.innerHTML = '';
-  if (!buildTableRowsFromLines()) buildTableRowsFromText();
+  if (!state.tableRows || !state.tableRows.length) {
+    const fromLines = computeTableRowsFromLines();
+    state.tableRows = fromLines.length ? fromLines : computeTableRowsFromText();
+  }
+  renderTableFromRows(state.tableRows);
   if (shouldRender) render();
 }
 
 // ------------------------------------------------------------------ 交互事件
+
+els.table.addEventListener('input', (event) => {
+  const td = event.target.closest('td');
+  if (!td || !state.tableRows) return;
+  const r = Number(td.dataset.row);
+  const c = Number(td.dataset.col);
+  if (Number.isInteger(r) && Number.isInteger(c) && state.tableRows[r]) {
+    state.tableRows[r][c] = td.textContent || '';
+  }
+});
 
 els.tabs.addEventListener('click', (event) => {
   const button = event.target.closest('.tab');
   if (!button || button.dataset.tab === state.tab) return;
   state.tab = button.dataset.tab;
   for (const tab of els.tabs.querySelectorAll('.tab')) {
-    tab.classList.toggle('active', tab === button);
+    const active = tab === button;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', String(active));
   }
   if (state.tab === 'table' && !state.loading) buildTable(false);
   render();
@@ -763,11 +829,13 @@ els.exportCsv.addEventListener('click', async () => {
 });
 
 els.choose.addEventListener('click', async () => {
+  if (state.loading) return;
   const picked = await window.ocr.chooseImage();
   if (picked && picked.ok && picked.dataURL) await applyImage(picked.dataURL);
 });
 
 els.pasteImg.addEventListener('click', async () => {
+  if (state.loading) return;
   const res = await window.ocr.readClipboardImage();
   if (res && res.ok && res.dataURL) {
     await applyImage(res.dataURL);
@@ -777,8 +845,13 @@ els.pasteImg.addEventListener('click', async () => {
 });
 
 els.grab.addEventListener('click', async () => {
+  if (state.loading || state.capturing) return;
+  const reqId = ++state.ocrReqId;
+  state.capturing = true;
   try {
     const res = await window.ocr.capture();
+    state.capturing = false;
+    if (reqId !== state.ocrReqId) return;
     if (!res) {
       if (state.loading) { state.loading = false; render(); }
       return;
@@ -792,6 +865,11 @@ els.grab.addEventListener('click', async () => {
       render();
       return;
     }
+    if (res.handled) {
+      state.loading = false;
+      render();
+      return;
+    }
     state.dataURL = String(res.dataURL || state.dataURL);
     state.loading = false;
     resetResult();
@@ -801,6 +879,8 @@ els.grab.addEventListener('click', async () => {
     if (state.tab === 'table') buildTable(false);
     render();
   } catch (err) {
+    state.capturing = false;
+    if (reqId !== state.ocrReqId) return;
     state.loading = false;
     state.error = '截图识别失败';
     showToast(state.error);
@@ -810,9 +890,31 @@ els.grab.addEventListener('click', async () => {
 
 // 全窗口拖放图片支持（即使已有图片也可以直接拖新图替换）
 function readFile(file) {
+  if (state.loading) return;
   const reader = new FileReader();
   reader.onload = () => {
-    if (typeof reader.result === 'string') applyImage(reader.result);
+    if (typeof reader.result !== 'string') return;
+    const raw = reader.result;
+    const isBmp = /^data:image\/(?:x-ms-bmp|x-bmp|bmp);/i.test(raw) || /\.bmp$/i.test(file.name || '');
+    if (!isBmp) {
+      applyImage(raw);
+      return;
+    }
+    const normalized = raw.replace(/^data:image\/(?:x-ms-bmp|x-bmp);/i, 'data:image/bmp;');
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        applyImage(canvas.toDataURL('image/png'));
+      } catch (_) {
+        applyImage(normalized);
+      }
+    };
+    img.onerror = () => applyImage(normalized);
+    img.src = normalized;
   };
   reader.readAsDataURL(file);
 }
@@ -871,7 +973,7 @@ document.addEventListener('keydown', (event) => {
     const lower = key.toLowerCase();
     if (lower === 'r') {
       event.preventDefault();
-      rerun();
+      if (!state.loading) rerun();
     } else if (key === '0' && state.dataURL) {
       event.preventDefault();
       fitView();

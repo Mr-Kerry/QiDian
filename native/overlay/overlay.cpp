@@ -207,11 +207,14 @@ struct Op {
   COLORREF outline = RGB(24, 24, 28);
   int hasBg = 0;           // text background plate
   COLORREF bgColor = RGB(255, 255, 255);
+  int manualWidth = 0;
+  int seqNum = 0;
 };
 
 static std::vector<Op> g_ops;
-static std::vector<std::vector<Op>> g_undoStack;
-static std::vector<std::vector<Op>> g_redoStack;
+struct HistoryEntry { std::vector<Op> ops; int number; };
+static std::vector<HistoryEntry> g_undoStack, g_redoStack;
+static bool g_opChanged = false;
 
 static int g_tool = TOOL_SELECT;
 static int g_number = 0;
@@ -241,6 +244,7 @@ static RECT g_kindMenuRect{ 0, 0, 0, 0 };
 static RECT g_kindItems[2]{};
 static int g_pixelTool = TOOL_MOSAIC;
 static bool g_sliderDrag = false;
+static bool g_sliderPushedHistory = false;
 static RECT g_sliderRect{ 0, 0, 0, 0 };
 static int g_sliderMin = 2;
 static int g_sliderMax = 32;   // 0= 1=
@@ -382,15 +386,16 @@ static int JsonIntField(const std::string& text, const char* key, int fallback) 
   while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
   bool negative = false;
   if (pos < text.size() && text[pos] == '-') { negative = true; ++pos; }
-  int value = 0;
+  int64_t value = 0;
   bool any = false;
   while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
     value = value * 10 + (text[pos] - '0');
+    if (value > (int64_t)INT_MAX + negative) return fallback;
     ++pos;
     any = true;
   }
   if (!any) return fallback;
-  return negative ? -value : value;
+  return (int)(negative ? -value : value);
 }
 
 static std::wstring JsonStringField(const std::string& text, const char* key) {
@@ -446,8 +451,22 @@ static void LoadPrefs() {
   // Tool choice is session-local. An explicit --tool can override the default.
   g_tool = TOOL_SELECT;
   const std::wstring keys = JsonStringField(text, "toolKeys");
-  if (keys.size() >= (size_t)TOOL_COUNT) {
-    for (int i = 0; i < TOOL_COUNT; ++i) g_toolKeys[i] = keys[(size_t)i];
+  if (keys.size() == (size_t)TOOL_COUNT) {
+    bool valid = true;
+    bool seen[26]{};
+    wchar_t parsed[TOOL_COUNT]{};
+    for (int i = 0; i < TOOL_COUNT; ++i) {
+      const wchar_t ch = (wchar_t)towupper(keys[(size_t)i]);
+      if (ch < L'A' || ch > L'Z' || ch == L'C' || ch == L'W' || ch == L'G' || seen[ch - L'A']) {
+        valid = false;
+        break;
+      }
+      seen[ch - L'A'] = true;
+      parsed[i] = ch;
+    }
+    if (valid) {
+      for (int i = 0; i < TOOL_COUNT; ++i) g_toolKeys[i] = parsed[i];
+    }
   }
   g_penRadius = ClampIntLocal(JsonIntField(text, "penRadius", g_penRadius), 0, 20);
   g_arrowStart = ClampIntLocal(JsonIntField(text, "arrowStart", g_arrowStart), 0, 2);
@@ -463,13 +482,14 @@ static void LoadPrefs() {
   g_lastSel.top = JsonIntField(text, "lastT", 0);
   g_lastSel.right = JsonIntField(text, "lastR", 0);
   g_lastSel.bottom = JsonIntField(text, "lastB", 0);
-  g_hasLastSel = (g_lastSel.right - g_lastSel.left > 8 && g_lastSel.bottom - g_lastSel.top > 8);
+  g_hasLastSel = ((int64_t)g_lastSel.right - g_lastSel.left > 8 && (int64_t)g_lastSel.bottom - g_lastSel.top > 8);
 }
 
 static void SavePrefs() {
   const std::wstring path = OverlayConfigPath();
   if (path.empty()) return;
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  const auto tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+  std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
   if (!out) return;
   char keys[TOOL_COUNT + 1];
   for (int i = 0; i < TOOL_COUNT; ++i) {
@@ -494,6 +514,9 @@ static void SavePrefs() {
             g_snapEdges ? 1 : 0, g_snapGrabPx, g_snapReleasePx, g_snapWindowPx,
             (int)g_lastSel.left, (int)g_lastSel.top, (int)g_lastSel.right, (int)g_lastSel.bottom);
   out.write(buffer, (std::streamsize)strlen(buffer));
+  out.close();
+  if (!out || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    DeleteFileW(tmp.c_str());
 }
 
 //
@@ -510,9 +533,29 @@ static std::wstring g_toast;
 static ULONGLONG g_toastUntil = 0;
 
 //
+enum EditOutcome { EDIT_PENDING, EDIT_COMMITTED, EDIT_CANCELED, EDIT_FAILED };
+static EditOutcome g_editOutcome = EDIT_PENDING;
+static bool g_editExternalFocusLoss = false, g_editImeComposing = false;
+static int g_editFixedWidth = 0;
+static constexpr int kBoundPad = 4;
+static RECT TextArea(RECT bounds) {
+  if (bounds.right - bounds.left > kBoundPad * 2) {
+    bounds.left += kBoundPad;
+    bounds.right -= kBoundPad;
+  }
+  if (bounds.bottom - bounds.top > kBoundPad * 2) {
+    bounds.top += kBoundPad;
+    bounds.bottom -= kBoundPad;
+  }
+  return bounds;
+}
+static HWND g_editHwnd = nullptr;
 static WNDPROC g_editOldProc = nullptr;
 static bool g_editDone = false;
+static bool g_editCanceled = false;
 static bool g_textEditing = false;
+static bool g_updatingEditSize = false;
+static int g_editingOpIndex = -1;
 static std::wstring g_editText;
 static HBRUSH g_editBgBrush = nullptr;
 static HBITMAP g_editBgBitmap = nullptr;
@@ -520,6 +563,10 @@ static HFONT g_editFont = nullptr;
 static int g_editFontSize = 20;
 static COLORREF g_editColor = RGB(235, 66, 62);
 static RECT g_editRect{};
+static RECT g_editBounds{};
+static int g_editAnchorLeft = 0;
+static int g_editAnchorTop = 0;
+static int g_editMinWidth = 100;
 
 //
 struct Painter {
@@ -703,35 +750,37 @@ static bool OverwriteWithDxgi() {
                       const int oy = (int)(od.DesktopCoordinates.top - g_monitor.top);
                       const int ow = (int)(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
                       const int oh = (int)(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
-                      // Some drivers / RDP sessions hand back an all-black duplicated
-                      // frame; sample a grid and keep the GDI frame when it's blank.
-                      bool plausible = false;
-                      const int stepX = std::max(1, ow / 12);
-                      const int stepY = std::max(1, oh / 12);
-                      for (int y = 0; y < oh && !plausible; y += stepY) {
-                        const uint8_t* row = reinterpret_cast<const uint8_t*>(map.pData) + (size_t)y * map.RowPitch;
-                        for (int x = 0; x < ow; x += stepX) {
-                          if (row[(size_t)x * 4] || row[(size_t)x * 4 + 1] || row[(size_t)x * 4 + 2]) {
-                            plausible = true;
-                            break;
+                      if (od.Rotation == DXGI_MODE_ROTATION_IDENTITY && map.pData && ow > 0 && oh > 0 &&
+                          td.Width >= (UINT)ow && td.Height >= (UINT)oh && map.RowPitch >= (size_t)ow * 4) {
+                        // frame; sample a grid and keep the GDI frame when it's blank.
+                        bool plausible = false;
+                        const int stepX = std::max(1, ow / 12);
+                        const int stepY = std::max(1, oh / 12);
+                        for (int y = 0; y < oh && !plausible; y += stepY) {
+                          const uint8_t* row = reinterpret_cast<const uint8_t*>(map.pData) + (size_t)y * map.RowPitch;
+                          for (int x = 0; x < ow; x += stepX) {
+                            if (row[(size_t)x * 4] || row[(size_t)x * 4 + 1] || row[(size_t)x * 4 + 2]) {
+                              plausible = true;
+                              break;
+                            }
                           }
                         }
-                      }
-                      if (plausible) {
-                        for (int y = 0; y < oh; ++y) {
-                          const int dy = oy + y;
-                          if (dy < 0 || dy >= g_height) continue;
-                          const uint8_t* src = reinterpret_cast<const uint8_t*>(map.pData) + (size_t)y * map.RowPitch;
-                          const int x0 = std::max(0, -ox);
-                          const int x1 = std::min(ow, g_width - ox);
-                          if (x1 > x0) {
-                            memcpy(g_bits + ((size_t)dy * g_width + ox + x0) * 4, src + (size_t)x0 * 4,
-                                   (size_t)(x1 - x0) * 4);
+                        if (plausible) {
+                          for (int y = 0; y < oh; ++y) {
+                            const int dy = oy + y;
+                            if (dy < 0 || dy >= g_height) continue;
+                            const uint8_t* src = reinterpret_cast<const uint8_t*>(map.pData) + (size_t)y * map.RowPitch;
+                            const int x0 = std::max(0, -ox);
+                            const int x1 = std::min(ow, g_width - ox);
+                            if (x1 > x0) {
+                              memcpy(g_bits + ((size_t)dy * g_width + ox + x0) * 4, src + (size_t)x0 * 4,
+                                     (size_t)(x1 - x0) * 4);
+                            }
                           }
+                          any = true;
+                        } else {
+                          Dbg("DXGI frame black, GDI frame kept");
                         }
-                        any = true;
-                      } else {
-                        Dbg("DXGI frame black, GDI frame kept");
                       }
                       context->Unmap(staging, 0);
                     }
@@ -760,7 +809,7 @@ static bool OverwriteWithDxgi() {
   return any;
 }
 
-static void CaptureScreen() {
+static bool CaptureScreen() {
   BITMAPINFO bmi{};
   bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   bmi.bmiHeader.biWidth = g_width;
@@ -770,11 +819,13 @@ static void CaptureScreen() {
   bmi.bmiHeader.biCompression = BI_RGB;
 
   g_screen = GetDC(nullptr);
+  if (!g_screen) return false;
   g_mem = CreateCompatibleDC(g_screen);
   g_bitmap = CreateDIBSection(g_screen, &bmi, DIB_RGB_COLORS, (void**)&g_bits, nullptr, 0);
-  if (!g_bitmap || !g_bits) return;
+  if (!g_mem || !g_bitmap || !g_bits) return false;
   g_oldBitmap = SelectObject(g_mem, g_bitmap);
-  BitBlt(g_mem, 0, 0, g_width, g_height, g_screen, g_monitor.left, g_monitor.top, SRCCOPY | CAPTUREBLT);
+  if (!g_oldBitmap || g_oldBitmap == HGDI_ERROR ||
+      !BitBlt(g_mem, 0, 0, g_width, g_height, g_screen, g_monitor.left, g_monitor.top, SRCCOPY | CAPTUREBLT) || !GdiFlush()) return false;
 
   // Prefer the GPU frame; GDI stays
   // as the fallback for RDP / exotic drivers / protected outputs.
@@ -802,10 +853,11 @@ static void CaptureScreen() {
   g_srcDc = CreateCompatibleDC(g_screen);
   void* srcBits = nullptr;
   g_srcBitmap = CreateDIBSection(g_screen, &bmi, DIB_RGB_COLORS, &srcBits, nullptr, 0);
-  if (g_srcBitmap && srcBits) {
+  if (g_srcDc && g_srcBitmap && srcBits) {
     memcpy(srcBits, g_base.data(), g_base.size());
     g_srcOld = SelectObject(g_srcDc, g_srcBitmap);
   }
+  return g_srcOld && g_srcOld != HGDI_ERROR;
 }
 
 static void BoxBlurPass(std::vector<uint8_t>& buf, int radius) {
@@ -866,14 +918,21 @@ static const std::vector<uint8_t>* BlurLevelFor(int radius) {
   for (const BlurLevel& item : g_blurCache) {
     if (item.radius == radius) return &item.pixels;
   }
-  BlurLevel level;
-  level.radius = radius;
-  level.pixels.assign(g_base.begin(), g_base.end());
-  const int boxRadius = std::max(1, (int)std::lround(radius / 1.5));
-  for (int i = 0; i < 3; ++i) BoxBlurPass(level.pixels, boxRadius);
-  if (g_blurCache.size() >= 3) g_blurCache.erase(g_blurCache.begin());
-  g_blurCache.push_back(std::move(level));
-  return &g_blurCache.back().pixels;
+  constexpr size_t budget = 128u * 1024 * 1024;
+  if (g_base.empty() || g_base.size() > budget) return nullptr;
+  while (g_blurCache.size() >= std::min<size_t>(3, budget / g_base.size()))
+    g_blurCache.erase(g_blurCache.begin());
+  try {
+    BlurLevel level;
+    level.radius = radius;
+    level.pixels.assign(g_base.begin(), g_base.end());
+    const int boxRadius = std::max(1, (int)std::lround(radius / 1.5));
+    for (int i = 0; i < 3; ++i) BoxBlurPass(level.pixels, boxRadius);
+    g_blurCache.push_back(std::move(level));
+    return &g_blurCache.back().pixels;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
 }
 
 //   / 2 / 3
@@ -888,23 +947,25 @@ static int BlurRadiusFromLevel(int level) {
 // ------------------------------------------------------------------
 
 static void PushHistory() {
-  g_undoStack.push_back(g_ops);
+  g_undoStack.push_back({g_ops, g_number});
   g_redoStack.clear();
   if (g_undoStack.size() > 120) g_undoStack.erase(g_undoStack.begin());
 }
 
 static void UndoOp() {
   if (g_undoStack.empty()) return;
-  g_redoStack.push_back(g_ops);
-  g_ops = g_undoStack.back();
+  g_redoStack.push_back({g_ops, g_number});
+  g_number = g_undoStack.back().number;
+  g_ops = std::move(g_undoStack.back().ops);
   g_undoStack.pop_back();
   g_selectedOp = -1;
 }
 
 static void RedoOp() {
   if (g_redoStack.empty()) return;
-  g_undoStack.push_back(g_ops);
-  g_ops = g_redoStack.back();
+  g_undoStack.push_back({g_ops, g_number});
+  g_number = g_redoStack.back().number;
+  g_ops = std::move(g_redoStack.back().ops);
   g_redoStack.pop_back();
   g_selectedOp = -1;
 }
@@ -947,15 +1008,22 @@ static bool PointNearSegment(POINT p, POINT a, POINT b, int tolerance) {
   return std::hypot(p.x - x, p.y - y) <= tolerance;
 }
 
-static bool HitOp(const Op& op, POINT p) {
-  const int tol = std::max(6, op.width / 2 + 4);
+static bool HitOp(const Op& op, POINT p, int extra = 0) {
+  if (op.angle) {
+    const RECT b = OpBounds(op);
+    const double cx = (b.left + b.right) * .5, cy = (b.top + b.bottom) * .5;
+    const double a = -op.angle * 3.141592653589793 / 180;
+    const double x = p.x - cx, y = p.y - cy;
+    p = {std::lround(cx + x*cos(a) - y*sin(a)), std::lround(cy + x*sin(a) + y*cos(a))};
+  }
+  const int tol = extra ? extra + op.width / 2 : std::max(6, op.width / 2 + 4);
   switch (op.type) {
     case TOOL_RECT:
     case TOOL_ELLIPSE:
     case TOOL_MOSAIC:
     case TOOL_BLUR: {
       if ((op.type == TOOL_MOSAIC || op.type == TOOL_BLUR) && op.shape == 2 && !op.points.empty()) {
-        const int rtol = std::max(8, op.width / 2 + 4);
+        const int rtol = extra ? tol : std::max(8, op.width / 2 + 4);
         if (op.points.size() == 1) {
           return std::hypot((double)p.x - op.points[0].x, (double)p.y - op.points[0].y) <= rtol;
         }
@@ -969,14 +1037,16 @@ static bool HitOp(const Op& op, POINT p) {
     }
     case TOOL_TEXT: {
       const RECT b = NormalizedBox(op.box);
-      return p.x >= b.left - 4 && p.x <= b.right + 4 && p.y >= b.top - 4 && p.y <= b.bottom + 4;
+      return p.x >= b.left - 4 - extra && p.x <= b.right + 4 + extra && p.y >= b.top - 4 - extra && p.y <= b.bottom + 4 + extra;
     }
     case TOOL_NUMBER: {
-      return !op.points.empty() && std::hypot((double)p.x - op.points[0].x, (double)p.y - op.points[0].y) <= 18;
+      return !op.points.empty() && std::hypot((double)p.x - op.points[0].x, (double)p.y - op.points[0].y) <= 18 + extra;
     }
     case TOOL_ERASER: {
-      for (const POINT& q : op.points) {
-        if (std::hypot((double)p.x - q.x, (double)p.y - q.y) <= std::max(6, op.width / 2)) return true;
+      const int radius = std::max(6, op.width / 2) + extra;
+      if (op.points.size() == 1) return std::hypot((double)p.x - op.points[0].x, (double)p.y - op.points[0].y) <= radius;
+      for (size_t i = 1; i < op.points.size(); ++i) {
+        if (PointNearSegment(p, op.points[i-1], op.points[i], radius)) return true;
       }
       return false;
     }
@@ -989,6 +1059,22 @@ static bool HitOp(const Op& op, POINT p) {
     if (PointNearSegment(p, op.points[i - 1], op.points[i], tol)) return true;
   }
   return false;
+}
+
+static void EraseStroke(POINT from, POINT to) {
+  const int radius = std::max(1, g_eraserBrush / 2);
+  const int steps = std::max(1, (int)std::ceil(std::hypot(to.x-from.x, to.y-from.y) / radius));
+  for (int i = (int)g_ops.size()-1; i >= 0; --i) {
+    for (int j = 0; j <= steps; ++j) {
+      POINT p{from.x + (to.x-from.x)*j/steps, from.y + (to.y-from.y)*j/steps};
+      if (!HitOp(g_ops[i], p, radius)) continue;
+      if (!g_eraserPushedHistory) PushHistory();
+      g_eraserPushedHistory = true;
+      g_ops.erase(g_ops.begin()+i);
+      g_selectedOp = -1;
+      break;
+    }
+  }
 }
 
 static int FindOpAt(POINT p) {
@@ -1035,9 +1121,10 @@ static Op ResizeOp(const Op& src, const RECT& ob, int edge, POINT p) {
   const int nw = std::max(1, right - left);
   const int nh = std::max(1, bottom - top);
   if (op.type == TOOL_TEXT || op.type == TOOL_RECT || op.type == TOOL_ELLIPSE ||
-      op.type == TOOL_MOSAIC || op.type == TOOL_BLUR) {
+      ((op.type == TOOL_MOSAIC || op.type == TOOL_BLUR) && (op.shape != 2 || op.points.empty()))) {
     op.box = { left, top, right, bottom };
   } else {
+    if (op.type == TOOL_MOSAIC || op.type == TOOL_BLUR) op.box = { left, top, right, bottom };
     for (POINT& q : op.points) {
       q.x = left + (int)((q.x - ob.left) * (double)nw / ow);
       q.y = top + (int)((q.y - ob.top) * (double)nh / oh);
@@ -1153,20 +1240,39 @@ static void DrawVectorOp(Graphics& g, const Op& op) {
     }
     case TOOL_TEXT: {
       if (op.text.empty()) break;
+      std::wstring renderText;
+      renderText.reserve(op.text.size());
+      for (size_t i = 0; i < op.text.size(); ++i) {
+        if (op.text[i] == L'\r') {
+          if (i + 1 < op.text.size() && op.text[i + 1] == L'\n') ++i;
+          renderText.push_back(L'\n');
+        } else {
+          renderText.push_back(op.text[i]);
+        }
+      }
       const RECT b = NormalizedBox(op.box);
-      StringFormat format(StringFormatFlagsNoWrap);
+      StringFormat format(StringFormat::GenericTypographic());
+      format.SetFormatFlags((format.GetFormatFlags() | StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoClip) &
+                            ~(StringFormatFlagsNoWrap | StringFormatFlagsLineLimit));
       format.SetAlignment(StringAlignmentNear);
       format.SetLineAlignment(StringAlignmentNear);
       format.SetTrimming(StringTrimmingNone);
       Font* font = UiFont(std::max(8, op.fontSize), op.bold != 0);
       SolidBrush brush(color);
-      const RectF measured = MeasureText(g, op.text, font);
-      const REAL bw = std::max(measured.Width + 10.0f, (REAL)std::max(16, (int)(b.right - b.left) + 8));
-      const REAL bh = std::max(measured.Height + 6.0f, (REAL)std::max(16, (int)(b.bottom - b.top) + 4));
-      const RectF layout((REAL)b.left, (REAL)b.top - 2, bw, bh);
+      const REAL padX = 4.0f;
+      const REAL boxW = (REAL)std::max(16, (int)(b.right - b.left));
+      const REAL boxH = (REAL)std::max(16, (int)(b.bottom - b.top));
+      const REAL textW = std::max(12.0f, boxW - padX * 2.0f);
+      RectF measured(0, 0, 0, 0);
+      g.MeasureString(renderText.c_str(), (INT)renderText.size(), font,
+                      RectF(0.0f, 0.0f, textW, 100000.0f), &format, &measured);
+      const REAL layoutH = std::max(measured.Height + 6.0f, boxH);
+      const RectF layout((REAL)b.left + padX, (REAL)b.top, textW, layoutH);
       const double lum = 0.299 * GetRValue(op.color) + 0.587 * GetGValue(op.color) + 0.114 * GetBValue(op.color);
       if (op.hasBg) {
-        const RectF plate(layout.X - 6.0f, layout.Y - 2.0f, measured.Width + 14.0f, measured.Height + 8.0f);
+        const REAL plateW = std::max(measured.Width + 12.0f, 24.0f);
+        const RectF plate(std::max((REAL)g_selection.left, (REAL)b.left - 2.0f),
+                          std::max((REAL)g_selection.top, (REAL)b.top - 4.0f), plateW, measured.Height + 8.0f);
         if (lum > 185.0) {
           FillRounded(g, plate, 6.0f, Color(224, 22, 26, 36));
           StrokeRounded(g, plate, 6.0f, Color(110, 255, 255, 255), 1.2f);
@@ -1177,7 +1283,7 @@ static void DrawVectorOp(Graphics& g, const Op& op) {
       }
       if (op.hasOutline && g_fontFamily) {
         GraphicsPath path;
-        path.AddString(op.text.c_str(), (INT)op.text.size(), g_fontFamily,
+        path.AddString(renderText.c_str(), (INT)renderText.size(), g_fontFamily,
                        op.bold ? FontStyleBold : FontStyleRegular, (REAL)op.fontSize, layout, &format);
         const Color outCol = (lum < 95.0) ? Color(255, 255, 255, 255) : Color(245, 20, 24, 34);
         Pen stroke(outCol, 3.2f);
@@ -1185,7 +1291,7 @@ static void DrawVectorOp(Graphics& g, const Op& op) {
         g.DrawPath(&stroke, &path);
         g.FillPath(&brush, &path);
       } else {
-        g.DrawString(op.text.c_str(), (INT)op.text.size(), font, layout, &format, &brush);
+        g.DrawString(renderText.c_str(), (INT)renderText.size(), font, layout, &format, &brush);
       }
       break;
     }
@@ -1196,7 +1302,7 @@ static void DrawVectorOp(Graphics& g, const Op& op) {
       g.FillEllipse(&brush, (REAL)(op.points[0].x - radius), (REAL)(op.points[0].y - radius),
                     (REAL)(radius * 2), (REAL)(radius * 2));
       wchar_t label[16];
-      swprintf_s(label, L"%d", op.width);
+      swprintf_s(label, L"%d", op.seqNum);
       StringFormat format;
       format.SetAlignment(StringAlignmentCenter);
       format.SetLineAlignment(StringAlignmentCenter);
@@ -1261,7 +1367,7 @@ static void StampMosaic(int cx, int cy, int radius, int block) {
 
 static void StampBlur(int cx, int cy, int radius, int blurRadius) {
   const std::vector<uint8_t>* src = BlurLevelFor(blurRadius);
-  if (!src) return;
+  if (!src) { StampMosaic(cx, cy, radius, std::max(8, blurRadius)); return; }
   for (int y = std::max(cy - radius, 0); y <= std::min(cy + radius, g_height - 1); ++y) {
     for (int x = std::max(cx - radius, 0); x <= std::min(cx + radius, g_width - 1); ++x) {
       if (std::hypot((double)x - cx, (double)y - cy) > radius) continue;
@@ -1342,7 +1448,7 @@ static void PaintBlur(const Op& op) {
   const RECT box = NormalizedBox(op.box);
   if (box.right <= box.left || box.bottom <= box.top) return;
   const std::vector<uint8_t>* src = BlurLevelFor(op.block);
-  if (!src || src->empty()) return;
+  if (!src || src->empty()) { PaintMosaic(op); return; }
   const int x0 = std::max((int)box.left, 0), x1 = std::min((int)box.right, g_width);
   const int y0 = std::max((int)box.top, 0), y1 = std::min((int)box.bottom, g_height);
   for (int y = y0; y < y1; ++y) {
@@ -1404,7 +1510,12 @@ static void EnsureDraftSurface(const RECT& sel) {
   g_draftBmp = CreateDIBSection(g_screen, &bmi, DIB_RGB_COLORS, &g_draftBits, nullptr, 0);
   if (!g_draftBmp || !g_draftBits) return;
   g_draftDc = CreateCompatibleDC(g_screen);
-  if (g_draftDc) SelectObject(g_draftDc, g_draftBmp);
+  if (!g_draftDc || !SelectObject(g_draftDc, g_draftBmp)) {
+    if (g_draftDc) DeleteDC(g_draftDc);
+    g_draftDc = nullptr;
+    g_draftBits = nullptr;
+    return;
+  }
   g_draftW = w;
   g_draftH = h;
   g_draftStamped = 0;
@@ -1493,53 +1604,56 @@ static HDC g_cacheDc = nullptr;
 static void* g_cacheBits = nullptr;
 static int g_cacheW = 0;
 static int g_cacheH = 0;
-static size_t g_cacheSig = 0;
 static int g_cacheCount = 0;
 static size_t g_cachePrefix = 0;
 static RECT g_cacheSel{ 0, 0, 0, 0 };
 
 static size_t HashSingleOp(const Op& op) {
-  size_t v = (size_t)op.type;
-  v = v * 31 + (size_t)(op.box.left + op.box.top * 3 + op.box.right * 7 + op.box.bottom * 11);
-  v = v * 31 + op.points.size();
-  v = v * 31 + (size_t)op.color + (size_t)op.width * 17 + (size_t)op.block * 23 + (size_t)op.alpha * 29;
-  v = v * 31 + (size_t)op.angle + (size_t)op.fontSize * 37 + (size_t)op.shape * 41 + (size_t)op.radius * 43;
-  v = v * 31 + (size_t)op.bold * 47 + (size_t)op.hasOutline * 53 + (size_t)op.hasBg * 59;
-  v = v * 31 + (size_t)op.arrowStart * 61 + (size_t)op.arrowEnd * 67 + op.text.size() * 71;
-  for (wchar_t ch : op.text) v = v * 131 + (size_t)ch;
+  size_t v = 14695981039346656037ull;
+  auto mix = [&](size_t x) { v = (v ^ x) * 1099511628211ull; };
+  mix(op.type); mix(op.box.left); mix(op.box.top); mix(op.box.right); mix(op.box.bottom);
+  mix(op.points.size());
+  for (const POINT& p : op.points) { mix(p.x); mix(p.y); }
+  mix(op.color); mix(op.width); mix(op.block); mix(op.alpha);
+  mix(op.angle); mix(op.fontSize); mix(op.shape); mix(op.radius);
+  mix(op.bold); mix(op.hasOutline); mix(op.outline); mix(op.hasBg); mix(op.bgColor);
+  mix(op.arrowStart); mix(op.arrowEnd); mix(op.manualWidth); mix(op.seqNum);
+  for (wchar_t ch : op.text) mix(ch);
   return v;
 }
 
-static size_t OpsContentHash() {
-  size_t h = g_ops.size() * 1315423911u;
-  for (const Op& op : g_ops) {
-    h ^= HashSingleOp(op) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-  }
-  return h;
+static RECT ClipScreen(RECT r) {
+  return {ClampInt(r.left, 0, g_width), ClampInt(r.top, 0, g_height),
+          ClampInt(r.right, 0, g_width), ClampInt(r.bottom, 0, g_height)};
 }
 
 static size_t HashOpsPrefix(int n) {
-  size_t h = (size_t)n * 1315423911u;
+  size_t h = (size_t)n * 1315423911u ^ (size_t)(g_editingOpIndex + 2) * 2654435761u;
   for (int i = 0; i < n; ++i) {
+    if (i == g_editingOpIndex) continue;
     h ^= HashSingleOp(g_ops[(size_t)i]) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
   }
   return h;
 }
 
-static void AppendOpsToCache(int from, int to, const RECT& sel) {
+static void AppendOpsToCache(int from, int to, RECT sel) {
+  sel = ClipScreen(sel);
   const int w = (int)(sel.right - sel.left);
   const int h = (int)(sel.bottom - sel.top);
   if (!g_cacheDc || !g_cacheBits || w <= 0 || h <= 0) return;
   Graphics cg(g_cacheDc);
   cg.SetSmoothingMode(SmoothingModeAntiAlias);
   cg.SetPixelOffsetMode(PixelOffsetModeHalf);
-  cg.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+  cg.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
   const Painter saved = g_painter;
   g_painter = { (uint8_t*)g_cacheBits, w, h, (int)sel.left, (int)sel.top, sel };
   GraphicsState st = cg.Save();
   cg.TranslateTransform((REAL)-sel.left, (REAL)-sel.top);
   cg.SetClip(RectF((REAL)sel.left, (REAL)sel.top, (REAL)w, (REAL)h));
-  for (int i = from; i < to; ++i) DrawOp(cg, g_ops[(size_t)i]);
+  for (int i = from; i < to; ++i) {
+    if (i == g_editingOpIndex) continue;
+    DrawOp(cg, g_ops[(size_t)i]);
+  }
   cg.ResetClip();
   cg.Restore(st);
   cg.Flush(FlushIntentionSync);
@@ -1547,7 +1661,7 @@ static void AppendOpsToCache(int from, int to, const RECT& sel) {
 }
 
 static void EnsureCacheSurface(int w, int h) {
-  if (g_cacheBmp && g_cacheW == w && g_cacheH == h) return;
+  if (g_cacheDc && g_cacheBmp && g_cacheW == w && g_cacheH == h) return;
   if (g_cacheDc) { DeleteDC(g_cacheDc); g_cacheDc = nullptr; }
   if (g_cacheBmp) { DeleteObject(g_cacheBmp); g_cacheBmp = nullptr; }
   g_cacheBits = nullptr;
@@ -1561,12 +1675,17 @@ static void EnsureCacheSurface(int w, int h) {
   g_cacheBmp = CreateDIBSection(g_screen, &bmi, DIB_RGB_COLORS, &g_cacheBits, nullptr, 0);
   if (!g_cacheBmp || !g_cacheBits) return;
   g_cacheDc = CreateCompatibleDC(g_screen);
-  if (g_cacheDc) SelectObject(g_cacheDc, g_cacheBmp);
+  if (!g_cacheDc || !SelectObject(g_cacheDc, g_cacheBmp)) {
+    if (g_cacheDc) DeleteDC(g_cacheDc);
+    g_cacheDc = nullptr;
+    return;
+  }
   g_cacheW = w;
   g_cacheH = h;
 }
 
-static void RebuildOpCache(const RECT& sel) {
+static void RebuildOpCache(RECT sel) {
+  sel = ClipScreen(sel);
   const int w = (int)(sel.right - sel.left);
   const int h = (int)(sel.bottom - sel.top);
   if (w <= 0 || h <= 0) return;
@@ -1580,20 +1699,22 @@ static void RebuildOpCache(const RECT& sel) {
   Graphics cg(g_cacheDc);
   cg.SetSmoothingMode(SmoothingModeAntiAlias);
   cg.SetPixelOffsetMode(PixelOffsetModeHalf);
-  cg.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+  cg.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
   const Painter saved = g_painter;
   g_painter = { (uint8_t*)g_cacheBits, w, h, (int)sel.left, (int)sel.top, sel };
   GraphicsState st = cg.Save();
   cg.TranslateTransform((REAL)-sel.left, (REAL)-sel.top);
   cg.SetClip(RectF((REAL)sel.left, (REAL)sel.top, (REAL)w, (REAL)h));
-  for (const Op& op : g_ops) DrawOp(cg, op);
+  for (int i = 0; i < (int)g_ops.size(); ++i) {
+    if (i == g_editingOpIndex) continue;
+    DrawOp(cg, g_ops[(size_t)i]);
+  }
   cg.ResetClip();
   cg.Restore(st);
   cg.Flush(FlushIntentionSync);
   g_painter = saved;
 
-  g_cacheSig = OpsContentHash();
   g_cacheCount = (int)g_ops.size();
   g_cachePrefix = HashOpsPrefix(g_cacheCount);
   g_cacheSel = sel;
@@ -1601,7 +1722,7 @@ static void RebuildOpCache(const RECT& sel) {
 
 static void DrawOps(Graphics& g, int offX, int offY, bool includeDraft) {
   if (!g_hasSelection && !g_dragging) return;
-  const RECT sel = g_selection;
+  const RECT sel = ClipScreen(g_selection);
   const int w = (int)(sel.right - sel.left);
   const int h = (int)(sel.bottom - sel.top);
   if (w <= 0 || h <= 0) return;
@@ -1617,7 +1738,6 @@ static void DrawOps(Graphics& g, int offX, int offY, bool includeDraft) {
       AppendOpsToCache(g_cacheCount, count, sel);
       g_cacheCount = count;
       g_cachePrefix = HashOpsPrefix(count);
-      g_cacheSig = OpsContentHash();
     }
     if (g_cacheDc && g_cacheBits) {
       g.Flush(FlushIntentionSync);
@@ -1651,7 +1771,10 @@ static void DrawOps(Graphics& g, int offX, int offY, bool includeDraft) {
   GraphicsState st = g.Save();
   g.TranslateTransform((REAL)offX, (REAL)offY);
   g.SetClip(RectF((REAL)sel.left, (REAL)sel.top, (REAL)w, (REAL)h));
-  for (const Op& op : g_ops) DrawOp(g, op);
+  for (int i = 0; i < (int)g_ops.size(); ++i) {
+    if (i == g_editingOpIndex) continue;
+    DrawOp(g, g_ops[(size_t)i]);
+  }
   if (includeDraft && g_drawing) DrawOp(g, g_draft);
   g.ResetClip();
   g.Restore(st);
@@ -2002,6 +2125,10 @@ static bool ToolNeedsStyle(int tool) {
 }
 
 // 选中已有标注后，样式行跟随该标注的类型（V 选择工具下也能改颜色/线宽）
+static Op* SelectedText() {
+  return g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
+         g_ops[g_selectedOp].type == TOOL_TEXT ? &g_ops[g_selectedOp] : nullptr;
+}
 static int StyleTool() {
   if (g_tool == TOOL_SELECT && g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) {
     return g_ops[g_selectedOp].type;
@@ -2013,8 +2140,19 @@ static bool ToolUsesColor(int tool) {
   return tool != TOOL_MOSAIC && tool != TOOL_BLUR && tool != TOOL_ERASER;
 }
 
+static const Op* SelectedPixelOp() {
+  if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) {
+    const Op& op = g_ops[g_selectedOp];
+    if (op.type == TOOL_MOSAIC || op.type == TOOL_BLUR) return &op;
+  }
+  return nullptr;
+}
+
 static int CurrentBrush() {
-  switch (g_tool) {
+  if (const Op* px = SelectedPixelOp()) {
+    if (px->shape == 2 && px->width > 0) return px->width;
+  }
+  switch (StyleTool()) {
     case TOOL_MOSAIC: return g_mosaicBrush;
     case TOOL_BLUR: return g_blurBrush;
     case TOOL_ERASER: return g_eraserBrush;
@@ -2115,8 +2253,8 @@ static void LayoutToolbar() {
     addChip(ST_FONT, 1, 24);
     addSeparator();
     addChip(ST_BOLD, 0, 28);
-    addChip(ST_OUTLINE, g_textOutline, 30);
-    addChip(ST_BG, g_textBg, 30);
+    addChip(ST_OUTLINE, (SelectedText() ? SelectedText()->hasOutline : g_textOutline), 30);
+    addChip(ST_BG, (SelectedText() ? SelectedText()->hasBg : g_textBg), 30);
   } else if (styleTool == TOOL_ARROW) {
     for (int i = 0; i < 4; ++i) addChip(ST_WIDTH, kWidths[i], 28);
     addSeparator();
@@ -2193,6 +2331,20 @@ static int HitSelection(POINT p) {
   return 0;
 }
 
+static void FitTextOpBox(Op& op, bool keepWidth = false, bool preserveTaller = false,
+                         const RECT* customBounds = nullptr, int edge = 0);
+static void RememberSelection() {
+  if (!g_hasSelection) return;
+  g_lastSel = ClipScreen(g_selection);
+  g_hasLastSel = true;
+  for (Op& op : g_ops) {
+    if (op.type != TOOL_TEXT) continue;
+    const RECT& b = op.box;
+    if (b.left < g_selection.left || b.top < g_selection.top ||
+        b.right > g_selection.right || b.bottom > g_selection.bottom)
+      FitTextOpBox(op, op.manualWidth != 0);
+  }
+}
 static void SelectRect(RECT r) {
   r = NormalizedBox(r);
   r.left = ClampInt((int)r.left, 0, g_width - 1);
@@ -2202,6 +2354,7 @@ static void SelectRect(RECT r) {
   g_selection = r;
   g_hasSelection = ((int)(r.right - r.left) > 1 && (int)(r.bottom - r.top) > 1);
   if (g_hasSelection) {
+    if (g_dragMode != 3) RememberSelection();
     g_hoverVisible = false;
     g_deferredProbe = false;
   }
@@ -2211,6 +2364,7 @@ static void ClearOps() {
   if (g_ops.empty()) return;
   PushHistory();
   g_ops.clear();
+  g_number = 0;
   g_selectedOp = -1;
 }
 
@@ -2835,8 +2989,12 @@ static ProbeResult Probe(Automation& api, ProbeRequest req) {
     for (int id : {-25, -4}) {
       if (g_probeQuit.load()) return res;
       DWORD_PTR wake{};
-      if (SendMessageTimeoutW(target, WM_GETOBJECT, 0, (LPARAM)id, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, &wake))
+      if (SendMessageTimeoutW(target, WM_GETOBJECT, 0, (LPARAM)id, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, &wake)) {
         sent = true;
+        IAccessible* acc = nullptr;
+        if (wake && SUCCEEDED(ObjectFromLresult((LRESULT)wake, IID_IAccessible, 0, (void**)&acc)) && acc)
+          acc->Release();
+      }
     }
     if (sent)
       MarkRootWoken(target);
@@ -3210,6 +3368,7 @@ static void DrawSelectionChrome(Graphics& g) {
 }
 
 static void DrawOpSelection(Graphics& g) {
+  if (g_textEditing) return;
   if (g_selectedOp < 0 || g_selectedOp >= (int)g_ops.size()) return;
   const Op& op = g_ops[g_selectedOp];
   RECT b = OpBounds(op);
@@ -3407,8 +3566,9 @@ static void BuildSnapPool() {
   if (g_hoverVisible) screenRects.push_back(g_hoverRect);
 
   g_snapPool.rects.reserve(screenRects.size());
-  for (const RECT& r : screenRects) {
-    if (r.right <= 0 || r.bottom <= 0 || r.left >= g_width || r.top >= g_height) continue;
+  for (RECT r : screenRects) {
+    r = ClipScreen(r);
+    if (IsRectEmpty(&r)) continue;
     g_snapPool.rects.push_back(r);
     g_snapPool.xs.push_back(r.left);
     g_snapPool.xs.push_back(r.right);
@@ -3731,7 +3891,8 @@ static void DrawToolbarBody(Graphics& g) {
           break;
         }
         case ST_BRUSH: {
-          const bool usable = (styleTool == TOOL_ERASER) || (g_regionShape == 2);
+          const Op* selPx = SelectedPixelOp();
+          const bool usable = (styleTool == TOOL_ERASER) || ((selPx ? selPx->shape : g_regionShape) == 2);
           const bool active = usable && CurrentBrush() == item.value;
           if (active) FillRounded(g, r, 4.0f, kBtnActive);
           SolidBrush brush(active ? kAccent : (usable ? kIcon : kIconDisabled));
@@ -3754,7 +3915,8 @@ static void DrawToolbarBody(Graphics& g) {
           break;
         }
         case ST_SHAPE: {
-          const bool active = (g_regionShape == 0 && item.value == 0);
+          const Op* selPx = SelectedPixelOp();
+          const bool active = ((selPx ? selPx->shape : g_regionShape) == 0 && item.value == 0);
           if (active) FillRounded(g, r, 4.0f, Color(255, 210, 226, 252));
           const Color base = active ? kAccent : kIcon;
           Pen pen(base, 1.6f);
@@ -3782,7 +3944,8 @@ static void DrawToolbarBody(Graphics& g) {
           break;
         }
         case ST_SLIDER: {
-          const int cur = (styleTool == TOOL_BLUR) ? g_blurStrength : g_mosaicBlock;
+          const Op* selPx = SelectedPixelOp();
+          const int cur = selPx ? selPx->block : ((styleTool == TOOL_BLUR) ? g_blurStrength : g_mosaicBlock);
           const REAL trackY = r.Y + r.Height / 2;
           const REAL x0 = r.X + 4, x1 = r.X + r.Width - 4;
           Pen track(Color(255, 206, 210, 220), 3.0f);
@@ -3798,7 +3961,7 @@ static void DrawToolbarBody(Graphics& g) {
           break;
         }
         case ST_BOLD: {
-          const bool active = g_textBold != 0;
+          const bool active = (SelectedText() ? SelectedText()->bold : g_textBold) != 0;
           if (active) FillRounded(g, r, 4.0f, kBtnActive);
           StringFormat format;
           format.SetAlignment(StringAlignmentCenter);
@@ -3818,7 +3981,7 @@ static void DrawToolbarBody(Graphics& g) {
             g.DrawString(L"A+", -1, tipFont, r, &format, &brush);
           } else {
             wchar_t text[16];
-            swprintf_s(text, L"%d", g_textSize);
+            swprintf_s(text, L"%d", (SelectedText() ? SelectedText()->fontSize : g_textSize));
             g.DrawString(text, -1, tipFont, r, &format, &brush);
           }
           break;
@@ -3856,7 +4019,7 @@ static void DrawToolbarBody(Graphics& g) {
           break;
         }
         case ST_OUTLINE: {
-          const bool active = g_textOutline != 0;
+          const bool active = (SelectedText() ? SelectedText()->hasOutline : g_textOutline) != 0;
           if (active) FillRounded(g, r, 4.0f, kBtnActive);
           StringFormat format;
           format.SetAlignment(StringAlignmentCenter);
@@ -3868,7 +4031,7 @@ static void DrawToolbarBody(Graphics& g) {
           break;
         }
         case ST_BG: {
-          const bool active = g_textBg != 0;
+          const bool active = (SelectedText() ? SelectedText()->hasBg : g_textBg) != 0;
           if (active) FillRounded(g, r, 4.0f, kBtnActive);
           SolidBrush plate(active ? Color(90, kAccent.GetR(), kAccent.GetG(), kAccent.GetB())
                                   : Color(26, kIcon.GetR(), kIcon.GetG(), kIcon.GetB()));
@@ -3963,14 +4126,17 @@ static std::wstring StyleTooltipFor(const StyleHit& hit) {
       if (hit.value == 0) return L"减小字号";
       if (hit.value == 1) return L"增大字号";
       return L"当前字号 (Ctrl+滚轮调节)";
-    case ST_BOLD: return g_textBold ? L"文字加粗：已开启" : L"文字加粗";
-    case ST_OUTLINE: return g_textOutline ? L"文字描边：已开启" : L"文字描边（增强对比）";
-    case ST_BG: return g_textBg ? L"文字背景框：已开启" : L"文字背景框";
+    case ST_BOLD: return (SelectedText() ? SelectedText()->bold : g_textBold) ? L"文字加粗：已开启" : L"文字加粗";
+    case ST_OUTLINE: return (SelectedText() ? SelectedText()->hasOutline : g_textOutline) ? L"文字描边：已开启" : L"文字描边（增强对比）";
+    case ST_BG: return (SelectedText() ? SelectedText()->hasBg : g_textBg) ? L"文字背景框：已开启" : L"文字背景框";
     case ST_ERASER_MODE:
       return hit.value == 0 ? L"划擦模式（点击或划过标注即可擦除）" : L"框选擦除（框选区域内的标注）";
     case ST_CLEAR_OPS: return L"清空全部标注 (Ctrl+Z 可撤销)";
-    case ST_SHAPE:
-      return g_regionShape == 0 ? L"当前：矩形框选（点击切自由涂抹）" : L"当前：自由涂抹（点击切矩形框选）";
+    case ST_SHAPE: {
+      const Op* px = SelectedPixelOp();
+      const int shape = px ? px->shape : g_regionShape;
+      return shape == 0 ? L"当前：矩形框选（点击切自由涂抹）" : L"当前：自由涂抹（点击切矩形框选）";
+    }
     case ST_PIXELKIND:
       return styleTool == TOOL_MOSAIC ? L"当前：马赛克（点击切高斯模糊）" : L"当前：高斯模糊（点击切马赛克）";
     case ST_SLIDER:
@@ -4036,15 +4202,12 @@ static uint8_t* g_tbBits = nullptr;
 static int g_tbW = 0;
 static int g_tbH = 0;
 static RECT g_tbCard{};
-static long long g_tbKey[20]{};
+static long long g_tbKey[22]{};
 static bool g_tbValid = false;
 
 static void DestroyToolbarCache() {
-  if (g_tbDc) {
-    SelectObject(g_tbDc, g_tbOld);
-    DeleteObject(g_tbBmp);
-    DeleteDC(g_tbDc);
-  }
+  if (g_tbDc) DeleteDC(g_tbDc);
+  if (g_tbBmp) DeleteObject(g_tbBmp);
   g_tbDc = nullptr;
   g_tbBmp = nullptr;
   g_tbOld = nullptr;
@@ -4060,11 +4223,11 @@ static void ComputeToolbarKey(long long* key) {
   key[2] = g_cardRect.right;
   key[3] = g_cardRect.bottom;
   key[4] = g_hoverBtn;
-  key[5] = g_tool;
+  key[5] = (long long)StyleTool() * 100 + g_tool;
   key[6] = (long long)g_drawColor;
   key[7] = g_drawWidth;
-  key[8] = g_textSize;
-  key[9] = g_textBold;
+  key[8] = (SelectedText() ? SelectedText()->fontSize : g_textSize);
+  key[9] = (SelectedText() ? SelectedText()->bold : g_textBold);
   key[10] = g_mosaicBlock;
   key[11] = CurrentBrush();
   key[12] = (long long)g_undoStack.size();
@@ -4072,11 +4235,14 @@ static void ComputeToolbarKey(long long* key) {
   key[14] = g_toolbarVisible ? 1 : 0;
   key[15] = (long long)g_mosaicBrush * 1000000 + (long long)g_blurBrush * 1000 + g_eraserBrush +
             (long long)g_blurStrength * 1000000000LL;
-  // state that also changes the style row: region shape, caps, outline/bg
-  key[16] = (long long)g_regionShape * 10 + g_eraserMode;
-  key[17] = (long long)g_textOutline * 10 + g_textBg;
+  // state that also changes the style row: region shape, caps, outline/bg, pixel menu
+  key[16] = (long long)g_regionShape * 10 + g_eraserMode +
+            (g_kindMenuOpen ? 100 : 0) + (long long)g_pixelTool * 1000;
+  key[17] = (long long)(SelectedText() ? SelectedText()->hasOutline : g_textOutline) * 10 + (SelectedText() ? SelectedText()->hasBg : g_textBg);
   key[18] = (long long)g_arrowStart * 10 + g_arrowEnd;
   key[19] = (long long)g_penRadius * 100 + (g_hoverStyle + 2) + (g_ops.empty() ? 0 : 10000);
+  key[20] = g_selectedOp;
+  key[21] = (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) ? (long long)HashSingleOp(g_ops[g_selectedOp]) : 0;
 }
 
 //
@@ -4110,7 +4276,7 @@ static bool EnsureToolbarCache() {
     DestroyToolbarCache();
     return false;
   }
-  long long key[20]{};
+  long long key[22]{};
   ComputeToolbarKey(key);
   if (g_tbValid && g_tbW == w && g_tbH == h && memcmp(key, g_tbKey, sizeof(key)) == 0) return true;
 
@@ -4141,7 +4307,7 @@ static bool EnsureToolbarCache() {
   Graphics cacheGraphics(g_tbDc);
   cacheGraphics.SetSmoothingMode(SmoothingModeAntiAlias);
   cacheGraphics.SetPixelOffsetMode(PixelOffsetModeHalf);
-  cacheGraphics.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+  cacheGraphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
   cacheGraphics.TranslateTransform(-(REAL)g_cardRect.left, -(REAL)g_cardRect.top);
   DrawToolbarBody(cacheGraphics);
   ApplyToolbarMask();
@@ -4459,40 +4625,10 @@ static uint64_t OpsSignature() {
     h ^= v + 0x9e3779b97f4a7c15ull;
     h *= 1099511628211ull;
   };
-  mix(g_ops.size());
-  mix(g_draft.points.size());
-  mix(g_draft.type);
-  mix((uint64_t)(uint32_t)g_draft.box.left);
-  mix((uint64_t)(uint32_t)g_draft.box.top);
-  mix((uint64_t)(uint32_t)g_draft.box.right);
-  mix((uint64_t)(uint32_t)g_draft.box.bottom);
-  mix((uint64_t)(uint32_t)g_draft.block);
-  if (!g_draft.points.empty()) {
-    mix((uint64_t)(uint32_t)g_draft.points.back().x);
-    mix((uint64_t)(uint32_t)g_draft.points.back().y);
-  }
-  for (const Op& op : g_ops) {
-    mix(op.type);
-    mix((uint64_t)(uint32_t)op.box.left);
-    mix((uint64_t)(uint32_t)op.box.top);
-    mix((uint64_t)(uint32_t)op.box.right);
-    mix((uint64_t)(uint32_t)op.box.bottom);
-    mix(op.points.size());
-    mix(op.text.size());
-    mix((uint64_t)(uint32_t)op.width);
-    mix((uint64_t)(uint32_t)op.angle);
-    mix((uint64_t)(uint32_t)op.fontSize);
-    mix((uint64_t)(uint32_t)op.color);
-    mix((uint64_t)(uint32_t)op.bold);
-    mix((uint64_t)(uint32_t)op.hasOutline);
-    mix((uint64_t)(uint32_t)op.hasBg);
-    mix((uint64_t)(uint32_t)op.arrowStart);
-    mix((uint64_t)(uint32_t)op.arrowEnd);
-    mix((uint64_t)(uint32_t)op.block);
-    mix((uint64_t)(uint32_t)op.alpha);
-    mix((uint64_t)(uint32_t)op.shape);
-  }
+  mix(HashSingleOp(g_draft));
+  mix(HashOpsPrefix((int)g_ops.size()));
   mix(g_textEditing ? 1u : 0u);
+  mix((uint64_t)(g_editingOpIndex + 2));
   return h;
 }
 
@@ -4543,7 +4679,7 @@ static void Render() {
   Graphics g(g_mem);
   g.SetSmoothingMode(SmoothingModeAntiAlias);
   g.SetPixelOffsetMode(PixelOffsetModeHalf);
-  g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+  g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
 
   if (g_hasSelection || g_dragging) {
     g_painter = { g_bits, g_width, g_height, 0, 0, g_selection };
@@ -4582,12 +4718,12 @@ static void Render() {
   DrawHint(g);
   DrawToast(g);
   if (g_textEditing && g_editRect.right > g_editRect.left && g_editRect.bottom > g_editRect.top) {
-    RecordUi({ g_editRect.left - 4, g_editRect.top - 4, g_editRect.right + 4, g_editRect.bottom + 4 });
+    RecordUi({ g_editRect.left - 5, g_editRect.top - 5, g_editRect.right + 5, g_editRect.bottom + 5 });
     Pen pen(Color(210, 37, 99, 235), 1.2f);
     pen.SetDashStyle(DashStyleDash);
-    g.DrawRectangle(&pen, RectF((REAL)g_editRect.left - 1.0f, (REAL)g_editRect.top - 1.0f,
-                                (REAL)(g_editRect.right - g_editRect.left + 2),
-                                (REAL)(g_editRect.bottom - g_editRect.top + 2)));
+    g.DrawRectangle(&pen, RectF((REAL)g_editRect.left - 2.0f, (REAL)g_editRect.top - 2.0f,
+                                (REAL)(g_editRect.right - g_editRect.left + 4),
+                                (REAL)(g_editRect.bottom - g_editRect.top + 4)));
   }
 
   for (const OverlaySurface& item : g_surfaces) {
@@ -4609,6 +4745,120 @@ static void Render() {
 
 // ------------------------------------------------------------------
 
+static std::wstring NormalizeNewlinesToLf(const std::wstring& s) {
+  std::wstring out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == L'\r') {
+      if (i + 1 < s.size() && s[i + 1] == L'\n') ++i;
+      out.push_back(L'\n');
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
+static std::wstring NormalizeNewlinesToCrLf(const std::wstring& s) {
+  std::wstring out;
+  out.reserve(s.size() + 16);
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == L'\r') {
+      if (i + 1 < s.size() && s[i + 1] == L'\n') ++i;
+      out.append(L"\r\n");
+    } else if (s[i] == L'\n') {
+      out.append(L"\r\n");
+    } else {
+      out.push_back(s[i]);
+    }
+  }
+  return out;
+}
+
+static void FitTextOpBox(Op& op, bool keepWidth, bool preserveTaller, const RECT* customBounds, int edge) {
+  if (op.type != TOOL_TEXT || op.text.empty()) return;
+  HDC measureDc = g_mem ? g_mem : g_screen;
+  if (!measureDc) return;
+
+  const std::wstring renderText = NormalizeNewlinesToLf(op.text);
+  Graphics g(measureDc);
+  g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+  StringFormat format(StringFormat::GenericTypographic());
+  format.SetFormatFlags((format.GetFormatFlags() | StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoClip) &
+                        ~(StringFormatFlagsNoWrap | StringFormatFlagsLineLimit));
+  format.SetAlignment(StringAlignmentNear);
+  format.SetLineAlignment(StringAlignmentNear);
+  format.SetTrimming(StringTrimmingNone);
+  Font* font = UiFont(std::max(8, op.fontSize), op.bold != 0);
+
+  const RECT bounds = TextArea(customBounds ? *customBounds : g_selection);
+  if (IsRectEmpty(&bounds)) return;
+  const int minLeft = bounds.left, minTop = bounds.top;
+  int maxRight = bounds.right, maxBottom = bounds.bottom;
+  const RECT box = NormalizedBox(op.box);
+  const bool anchorRight = edge == 1 || edge == 4 || edge == 6;
+  const bool anchorBottom = edge >= 1 && edge <= 3;
+  if (anchorRight) maxRight = ClampInt(box.right, minLeft + 1, maxRight);
+  if (anchorBottom) maxBottom = ClampInt(box.bottom, minTop + 1, maxBottom);
+  const int fullAvailW = maxRight - minLeft, fullAvailH = maxBottom - minTop;
+  const int curW = ClampInt(box.right - box.left, 1, fullAvailW);
+  const int curH = ClampInt(box.bottom - box.top, 1, fullAvailH);
+  int left = ClampInt(box.left, minLeft, maxRight - (keepWidth ? curW : std::min(24, fullAvailW)));
+  int top = ClampInt(box.top, minTop, maxBottom - 1);
+  const int maxRightW = maxRight - left;
+
+  RectF unwrapped(0, 0, 0, 0);
+  g.MeasureString(renderText.c_str(), (INT)renderText.size(), font,
+                  RectF(0.0f, 0.0f, 100000.0f, 100000.0f), &format, &unwrapped);
+
+  int boxW = keepWidth
+    ? std::min(curW, maxRightW)
+    : ClampInt((int)std::ceil(unwrapped.Width) + 12, std::min(maxRightW, 24), maxRightW);
+
+  auto measureWrappedH = [&](int w) -> int {
+    const REAL textW = std::max(12.0f, (REAL)w - 8.0f);
+    RectF wrapped(0, 0, 0, 0);
+    g.MeasureString(renderText.c_str(), (INT)renderText.size(), font,
+                    RectF(0.0f, 0.0f, textW, 100000.0f), &format, &wrapped);
+    return std::max(op.fontSize + 8, (int)std::ceil(wrapped.Height) + 6);
+  };
+
+  int boxH = measureWrappedH(boxW);
+
+  // If the wrapped text would overflow the bottom of the selection, try shifting upward;
+  // if still too tall and room exists to the left (e.g. wide short selection), widen leftward.
+  if (!keepWidth && top + boxH > maxBottom) {
+    top = std::max(minTop, maxBottom - boxH);
+    if (boxH > fullAvailH && boxW < fullAvailW && left > minLeft) {
+      const int expandedW = ClampInt((int)std::ceil(unwrapped.Width) + 12, boxW, fullAvailW);
+      if (expandedW > boxW) {
+        left = std::max(minLeft, maxRight - expandedW);
+        boxW = maxRight - left;
+        boxH = measureWrappedH(boxW);
+        top = std::max(minTop, std::min(top, maxBottom - boxH));
+      }
+    }
+  }
+
+  if (preserveTaller) {
+    boxH = std::max(boxH, curH);
+  }
+  if (customBounds && boxH > fullAvailH) SetToast(L"文字超出选区高度，可缩小字号或扩大选区");
+  boxH = std::min(boxH, fullAvailH);
+  if (anchorRight) left = maxRight - boxW;
+  top = anchorBottom ? maxBottom - boxH : std::min(top, maxBottom - boxH);
+  op.box = {left, top, left + boxW, top + boxH};
+}
+
+static std::wstring ReadEditText(HWND edit) {
+  const int len = GetWindowTextLengthW(edit);
+  if (len <= 0) return {};
+  std::wstring buf((size_t)len + 1, L'\0');
+  const int got = GetWindowTextW(edit, buf.data(), len + 1);
+  buf.resize((size_t)std::max(0, got));
+  return buf;
+}
+
 static void DestroyEditBackground() {
   if (g_editBgBrush) { DeleteObject(g_editBgBrush); g_editBgBrush = nullptr; }
   if (g_editBgBitmap) { DeleteObject(g_editBgBitmap); g_editBgBitmap = nullptr; }
@@ -4616,7 +4866,7 @@ static void DestroyEditBackground() {
 
 static void RefreshEditBackground(HWND edit) {
   RECT rc{};
-  GetWindowRect(edit, &rc);
+  GetClientRect(edit, &rc);
   const int w = std::max(1, (int)(rc.right - rc.left));
   const int h = std::max(1, (int)(rc.bottom - rc.top));
   DestroyEditBackground();
@@ -4624,80 +4874,263 @@ static void RefreshEditBackground(HWND edit) {
   g_editBgBitmap = CreateCompatibleBitmap(g_mem, w, h);
   if (bgDc && g_editBgBitmap) {
     HGDIOBJ old = SelectObject(bgDc, g_editBgBitmap);
-    BitBlt(bgDc, 0, 0, w, h, g_mem, g_editRect.left, g_editRect.top, SRCCOPY);
-    SelectObject(bgDc, old);
-    g_editBgBrush = CreatePatternBrush(g_editBgBitmap);
+    if (old && old != HGDI_ERROR) {
+      const BOOL copied = BitBlt(bgDc, 0, 0, w, h, g_mem, g_editRect.left, g_editRect.top, SRCCOPY);
+      SelectObject(bgDc, old);
+      if (copied) g_editBgBrush = CreatePatternBrush(g_editBgBitmap);
+    }
   }
   if (bgDc) DeleteDC(bgDc);
+  if (!g_editBgBrush) DestroyEditBackground();
 }
 
-static void UpdateEditSize(HWND edit) {
-  wchar_t buffer[4096]{};
-  GetWindowTextW(edit, buffer, 4095);
+static bool UpdateEditSize(HWND edit) {
+  if (!edit || !IsWindow(edit) || g_updatingEditSize) return false;
+  struct Guard {
+    bool& flag;
+    Guard(bool& f) : flag(f) { flag = true; }
+    ~Guard() { flag = false; }
+  } guard(g_updatingEditSize);
+
+  const std::wstring text = ReadEditText(edit);
   HDC dc = GetDC(edit);
-  HGDIOBJ old = SelectObject(dc, g_editFont);
-  RECT calc{ 0, 0, std::max(160, (int)(g_editRect.right - g_editRect.left)), 0 };
-  DrawTextW(dc, buffer, -1, &calc, DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-  SelectObject(dc, old);
-  ReleaseDC(edit, dc);
-  const int width = std::max(160, std::min(g_width - (int)g_editRect.left - 4,
-                                           (int)g_editRect.right - (int)g_editRect.left));
-  const int height = std::max(g_editFontSize + 10, (int)calc.bottom - (int)calc.top + 8);
-  RECT rc{};
-  GetWindowRect(edit, &rc);
-  if ((int)(rc.bottom - rc.top) != height) {
-    const OverlaySurface* surf = SurfaceFor(GetParent(edit));
-    const int lx = (int)g_editRect.left - (surf ? (int)surf->rect.left : 0);
-    const int ly = (int)g_editRect.top - (surf ? (int)surf->rect.top : 0);
-    SetWindowPos(edit, HWND_TOP, lx, ly, width, height, SWP_NOACTIVATE);
-    g_editRect.right = g_editRect.left + width;
-    g_editRect.bottom = g_editRect.top + height;
-    RefreshEditBackground(edit);
-    Render();
+  HGDIOBJ old = dc ? SelectObject(dc, g_editFont) : nullptr;
+  TEXTMETRICW tm{};
+  if (dc) GetTextMetricsW(dc, &tm);
+  const int lineHeight = std::max(g_editFontSize, (int)tm.tmHeight + (int)tm.tmExternalLeading);
+
+  int maxLineW = 0;
+  if (dc && !text.empty()) {
+    size_t pos = 0;
+    while (pos <= text.size()) {
+      size_t end = text.find(L'\n', pos);
+      if (end == std::wstring::npos) end = text.size();
+      size_t segEnd = end;
+      if (segEnd > pos && text[segEnd - 1] == L'\r') --segEnd;
+      if (segEnd > pos) {
+        std::wstring line;
+        line.reserve(segEnd - pos);
+        for (size_t i = pos; i < segEnd; ++i) {
+          if (text[i] == L'\t') line.append(4, L' ');
+          else line.push_back(text[i]);
+        }
+        SIZE sz{};
+        if (GetTextExtentPoint32W(dc, line.c_str(), (int)line.size(), &sz)) {
+          maxLineW = std::max(maxLineW, (int)sz.cx);
+        }
+      }
+      if (end == text.size()) break;
+      pos = end + 1;
+    }
   }
+  if (dc) {
+    SelectObject(dc, old);
+    ReleaseDC(edit, dc);
+  }
+
+  const int kPadW = 4 + 4 + std::max(14, g_editFontSize / 2);
+  const int kPadY = 10;
+  const RECT area = TextArea(g_editBounds);
+  const int minLeft = area.left, maxRight = area.right;
+  const int minTop = area.top, maxBottom = area.bottom;
+  const int fullAvailW = maxRight - minLeft, maxHeight = maxBottom - minTop;
+  int targetLeft = ClampInt(g_editAnchorLeft, minLeft, maxRight - g_editMinWidth);
+  const int maxWidthAtAnchor = maxRight - targetLeft;
+  int targetWidth = g_editFixedWidth ? g_editMinWidth :
+      ClampInt(maxLineW + kPadW, g_editMinWidth, maxWidthAtAnchor);
+
+  const RECT origRect = g_editRect;
+  const int origW = std::max(1, (int)(origRect.right - origRect.left));
+  const int origH = std::max(1, (int)(origRect.bottom - origRect.top));
+  const OverlaySurface* surf = SurfaceFor(GetParent(edit));
+  const int surfLeft = surf ? (int)surf->rect.left : 0;
+  const int surfTop = surf ? (int)surf->rect.top : 0;
+
+  int curAppliedW = origW;
+  auto measureLinesAtWidth = [&](int w, int leftPos) -> int {
+    if (w != curAppliedW) {
+      SetWindowPos(edit, nullptr, leftPos - surfLeft, origRect.top - surfTop, w, origH,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+      curAppliedW = w;
+    }
+    return std::max(1, (int)SendMessageW(edit, EM_GETLINECOUNT, 0, 0));
+  };
+
+  int lineCount = measureLinesAtWidth(targetWidth, targetLeft);
+  int neededHeight = lineCount * lineHeight + kPadY;
+
+  // When text exceeds the selection height and room exists to the left, widen leftward so
+  // content still fits inside the screenshot bounds instead of scrolling off-screen.
+  if (!g_editFixedWidth && neededHeight > maxHeight && targetWidth < fullAvailW && targetLeft > minLeft) {
+    const int expandedW = ClampInt(maxLineW + kPadW, targetWidth, fullAvailW);
+    if (expandedW > targetWidth) {
+      targetLeft = std::max(minLeft, maxRight - expandedW);
+      targetWidth = maxRight - targetLeft;
+      lineCount = measureLinesAtWidth(targetWidth, targetLeft);
+      neededHeight = lineCount * lineHeight + kPadY;
+    }
+  }
+
+  const int targetHeight = std::min(neededHeight, maxHeight);
+  const int maxTop = std::max(minTop, maxBottom - targetHeight);
+  const int targetTop = ClampInt(g_editAnchorTop, minTop, maxTop);
+  const RECT newRect{ targetLeft, targetTop, targetLeft + targetWidth, targetTop + targetHeight };
+
+  const bool rectChanged = (newRect.left != origRect.left || newRect.top != origRect.top ||
+                            newRect.right != origRect.right || newRect.bottom != origRect.bottom);
+  if (rectChanged) {
+    g_editRect = newRect;
+    SetWindowPos(edit, HWND_TOP, newRect.left - surfLeft, newRect.top - surfTop,
+                 targetWidth, targetHeight, SWP_NOACTIVATE | SWP_NOREDRAW);
+    if (neededHeight <= maxHeight) {
+      const int firstVis = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+      if (firstVis > 0) SendMessageW(edit, EM_LINESCROLL, 0, -firstVis);
+    }
+    Render();
+    RefreshEditBackground(edit);
+    RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    return true;
+  }
+
+  if (neededHeight <= maxHeight) {
+    const int firstVis = (int)SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (firstVis > 0) {
+      SendMessageW(edit, EM_LINESCROLL, 0, -firstVis);
+      RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+      return true;
+    }
+  }
+  return false;
 }
 
 static void CaptureEditText(HWND edit) {
-  wchar_t buffer[4096]{};
-  GetWindowTextW(edit, buffer, 4095);
-  g_editText = buffer;
+  g_editText = NormalizeNewlinesToLf(ReadEditText(edit));
+}
+
+static void FinishTextEdit(HWND hwnd, bool canceled) {
+  if (g_editDone) return;
+  if (canceled) {
+    g_editText.clear();
+    g_editCanceled = true;
+    g_editOutcome = EDIT_CANCELED;
+  } else if (hwnd && IsWindow(hwnd)) {
+    CaptureEditText(hwnd);
+    g_editOutcome = EDIT_COMMITTED;
+  }
+  g_editDone = true;
+  HWND parent = (hwnd && IsWindow(hwnd)) ? GetParent(hwnd) : g_overlayHwnd;
+  if (hwnd && IsWindow(hwnd)) DestroyWindow(hwnd);
+  if (parent && IsWindow(parent)) PostMessageW(parent, WM_NULL, 0, 0);
 }
 
 static LRESULT CALLBACK TextEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-  if (msg == WM_KEYDOWN) {
+  if (msg == WM_ERASEBKGND) {
+    return 1;
+  }
+  if (msg == WM_PAINT) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    if (hdc) {
+      RECT rc{};
+      GetClientRect(hwnd, &rc);
+      const int cw = std::max(1, (int)(rc.right - rc.left));
+      const int ch = std::max(1, (int)(rc.bottom - rc.top));
+      HDC memDc = CreateCompatibleDC(hdc);
+      HBITMAP memBmp = memDc ? CreateCompatibleBitmap(hdc, cw, ch) : nullptr;
+      HGDIOBJ oldBmp = memBmp ? SelectObject(memDc, memBmp) : nullptr;
+      bool painted = false;
+      if (oldBmp && oldBmp != HGDI_ERROR) {
+        FillRect(memDc, &rc, g_editBgBrush ? g_editBgBrush : GetSysColorBrush(COLOR_WINDOW));
+        CallWindowProcW(g_editOldProc, hwnd, WM_PRINTCLIENT, (WPARAM)memDc, PRF_CLIENT);
+        painted = BitBlt(hdc, 0, 0, cw, ch, memDc, 0, 0, SRCCOPY) != FALSE;
+        SelectObject(memDc, oldBmp);
+      }
+      if (memBmp) DeleteObject(memBmp);
+      if (memDc) DeleteDC(memDc);
+      if (!painted) {
+        FillRect(hdc, &rc, GetSysColorBrush(COLOR_WINDOW));
+        CallWindowProcW(g_editOldProc, hwnd, WM_PRINTCLIENT, (WPARAM)hdc, PRF_CLIENT);
+      }
+    }
+    EndPaint(hwnd, &ps);
+    return 0;
+  }
+  if (msg == WM_IME_STARTCOMPOSITION) g_editImeComposing = true;
+  if (msg == WM_IME_ENDCOMPOSITION) g_editImeComposing = false;
+  if (msg == WM_KEYDOWN && !g_editImeComposing) {
     if (wp == VK_ESCAPE) {
-      g_editText.clear();
-      g_editDone = true;
-      DestroyWindow(hwnd);
+      FinishTextEdit(hwnd, true);
       return 0;
     }
     if (wp == VK_RETURN && !(GetKeyState(VK_SHIFT) & 0x8000)) {
-      CaptureEditText(hwnd);
-      g_editDone = true;
-      DestroyWindow(hwnd);
+      FinishTextEdit(hwnd, false);
+      return 0;
+    }
+    if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000)) {
+      SendMessageW(hwnd, EM_SETSEL, 0, -1);
+      RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
       return 0;
     }
   }
-  if (msg == WM_KILLFOCUS) {
-    if (!g_editDone) {
-      CaptureEditText(hwnd);
-      g_editDone = true;
-      DestroyWindow(hwnd);
+  if (msg == WM_CHAR && !g_editImeComposing) {
+    if (wp == VK_ESCAPE || wp == 1) return 0;
+    if (wp == VK_RETURN && !(GetKeyState(VK_SHIFT) & 0x8000)) return 0;
+  }
+  if (msg == WM_PASTE) {
+    std::wstring clip;
+    bool gotUnicode = false;
+    bool opened = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      if (OpenClipboard(hwnd)) { opened = true; break; }
+      Sleep(8);
     }
+    if (opened) {
+      HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+      if (hData) {
+        const wchar_t* ptr = (const wchar_t*)GlobalLock(hData);
+        if (ptr) {
+          clip = ptr;
+          gotUnicode = true;
+          GlobalUnlock(hData);
+        }
+      }
+      CloseClipboard();
+    }
+    if (gotUnicode) {
+      if (!clip.empty()) {
+        const std::wstring crlf = NormalizeNewlinesToCrLf(clip);
+        CallWindowProcW(g_editOldProc, hwnd, EM_REPLACESEL, TRUE, (LPARAM)crlf.c_str());
+      }
+      return 0;
+    }
+    const LRESULT pr = CallWindowProcW(g_editOldProc, hwnd, msg, wp, lp);
+    return pr;
+  }
+  if (msg == WM_KILLFOCUS) {
+    DWORD pid = 0;
+    if (wp) GetWindowThreadProcessId((HWND)wp, &pid);
+    g_editExternalFocusLoss = pid != GetCurrentProcessId();
+    FinishTextEdit(hwnd, false);
     return 0;
   }
-  if (msg == WM_CHAR && wp == VK_ESCAPE) return 0;
   const LRESULT result = CallWindowProcW(g_editOldProc, hwnd, msg, wp, lp);
-  if (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE) UpdateEditSize(hwnd);
+  if (!IsWindow(hwnd)) return result;
+
+  if (msg == EM_SETSEL || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+             msg == WM_LBUTTONDBLCLK || msg == WM_VSCROLL || msg == WM_HSCROLL ||
+             msg == WM_MOUSEWHEEL || msg == EM_LINESCROLL ||
+             (msg == WM_MOUSEMOVE && (wp & MK_LBUTTON))) {
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+  }
   return result;
 }
 
-static std::wstring EditTextAt(HWND owner, POINT point, const std::wstring& initial, int fontSize, COLORREF color, bool bold);
+static std::wstring EditTextAt(HWND owner, POINT point, const std::wstring& initial, int fontSize, COLORREF color, bool bold, int fixedWidth = 0);
 
 static void EditTextOp(HWND hwnd, int index) {
   if (index < 0 || index >= (int)g_ops.size()) return;
   if (g_ops[index].type != TOOL_TEXT) return;
-  const RECT box = g_ops[index].box;
+  const RECT box = NormalizedBox(g_ops[index].box);
   const std::wstring origin = g_ops[index].text;
   const int fontSize = g_ops[index].fontSize;
   const COLORREF color = g_ops[index].color;
@@ -4705,78 +5138,141 @@ static void EditTextOp(HWND hwnd, int index) {
   const int prevTool = g_tool;
   g_tool = TOOL_TEXT;
   g_selectedOp = index;
-  const std::wstring text = EditTextAt(hwnd, { (LONG)box.left, (LONG)box.top }, origin, fontSize, color, bold != 0);
-  if (!text.empty()) {
+  g_editingOpIndex = index;
+  const std::wstring text = EditTextAt(hwnd, { (LONG)box.left, (LONG)box.top }, origin, fontSize, color, bold != 0,
+                                       g_ops[index].manualWidth ? (box.right - box.left) : 0);
+  g_editingOpIndex = -1;
+  if (g_editOutcome == EDIT_COMMITTED && index < (int)g_ops.size() && text != origin) {
     PushHistory();
-    if (index < (int)g_ops.size()) {
-      g_ops[index].text = text;
-      g_ops[index].box = g_editRect;
-      g_ops[index].bold = bold;
+    if (text.find_first_not_of(L" \t\r\n") == std::wstring::npos) {
+      g_ops.erase(g_ops.begin() + index);
+      g_selectedOp = -1;
+    } else {
+      Op& op = g_ops[index];
+      op.text = text;
+      op.box = g_editRect;
+      FitTextOpBox(op, op.manualWidth != 0, false, &g_editBounds);
     }
-  } else if (g_editDone && index < (int)g_ops.size()) {
-    PushHistory();
-    g_ops.erase(g_ops.begin() + index);
-    g_selectedOp = -1;
   }
   g_tool = prevTool;
   Render();
 }
 
-static std::wstring EditTextAt(HWND owner, POINT point, const std::wstring& initial, int fontSize, COLORREF color, bool bold = false) {
+static std::wstring EditTextAt(HWND owner, POINT point, const std::wstring& initial, int fontSize, COLORREF color, bool bold, int fixedWidth) {
+  g_editOutcome = EDIT_PENDING;
+  g_editDone = g_editCanceled = g_editExternalFocusLoss = g_editImeComposing = false;
+  g_editText.clear();
+  g_editHwnd = nullptr;
+  g_editFixedWidth = fixedWidth;
   g_editFontSize = fontSize;
   g_editColor = color;
-  g_editRect = { point.x, point.y, point.x + 240, point.y + fontSize + 12 };
+
   const OverlaySurface* surf = SurfaceFor(owner);
-  const int localX = (int)point.x - (surf ? (int)surf->rect.left : 0);
-  const int localY = (int)point.y - (surf ? (int)surf->rect.top : 0);
+  const RECT surfRect = surf ? surf->rect : RECT{ 0, 0, g_width, g_height };
+  RECT bounds = g_hasSelection ? g_selection : surfRect;
+  bounds.left = std::max(bounds.left, surfRect.left);
+  bounds.top = std::max(bounds.top, surfRect.top);
+  bounds.right = std::min(bounds.right, surfRect.right);
+  bounds.bottom = std::min(bounds.bottom, surfRect.bottom);
+  if (IsRectEmpty(&bounds)) { g_editOutcome = EDIT_FAILED; return {}; }
+  g_editBounds = bounds;
 
   HFONT font = CreateFontW(-fontSize, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                            DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+  if (!font) { g_editOutcome = EDIT_FAILED; return {}; }
   g_editFont = font;
 
-  // Render dashed border into g_mem BEFORE creating the clipped child EDIT control,
+  int lineHeight = fontSize + 4;
+  if (HDC tmpDc = GetDC(owner)) {
+    HGDIOBJ old = SelectObject(tmpDc, font);
+    TEXTMETRICW tm{};
+    if (GetTextMetricsW(tmpDc, &tm)) {
+      lineHeight = std::max(fontSize, (int)tm.tmHeight + (int)tm.tmExternalLeading);
+    }
+    SelectObject(tmpDc, old);
+    ReleaseDC(owner, tmpDc);
+  }
+
+  const RECT area = TextArea(bounds);
+  const int minLeft = area.left, maxRight = area.right;
+  const int minTop = area.top, maxBottom = area.bottom;
+  const int availW = maxRight - minLeft;
+  const int initH = std::min(lineHeight + 10, maxBottom - minTop);
+  const int minW = std::min(availW, fixedWidth > 0 ? fixedWidth : std::max(96, fontSize * 5));
+
+  g_editMinWidth = minW;
+  g_editAnchorLeft = ClampInt((int)point.x, minLeft, std::max(minLeft, maxRight - minW));
+  g_editAnchorTop = ClampInt((int)point.y, minTop, std::max(minTop, maxBottom - initH));
+  g_editRect = { g_editAnchorLeft, g_editAnchorTop, g_editAnchorLeft + minW, g_editAnchorTop + initH };
+
+  const int localX = (int)g_editRect.left - (int)surfRect.left;
+  const int localY = (int)g_editRect.top - (int)surfRect.top;
+
+  // Render clean canvas + dashed border into g_mem BEFORE creating the clipped child EDIT control,
   // so WS_CLIPCHILDREN keeps the child EDIT rock-steady with zero mouse-move flicker.
   g_textEditing = true;
   g_hoverVisible = false;
   Render();
 
-  HWND edit = CreateWindowExW(0, L"EDIT", initial.c_str(),
-                              WS_CHILD | WS_VISIBLE | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL,
-                              localX, localY, g_editRect.right - g_editRect.left, fontSize + 12,
+  const std::wstring initialCrLf = NormalizeNewlinesToCrLf(initial);
+  HWND edit = CreateWindowExW(0, L"EDIT", initialCrLf.c_str(),
+                              WS_CHILD | WS_VISIBLE | ES_LEFT | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | ES_NOHIDESEL,
+                              localX, localY, g_editRect.right - g_editRect.left, g_editRect.bottom - g_editRect.top,
                               owner, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!edit) {
+    g_editOutcome = EDIT_FAILED;
     g_textEditing = false;
     DeleteObject(font);
     g_editFont = nullptr;
     return {};
   }
+  g_editHwnd = edit;
   SendMessageW(edit, WM_SETFONT, (WPARAM)font, TRUE);
+  SendMessageW(edit, EM_SETLIMITTEXT, 65536, 0);
   SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(4, 4));
   g_editOldProc = (WNDPROC)SetWindowLongPtrW(edit, GWLP_WNDPROC, (LONG_PTR)TextEditProc);
-  g_editDone = false;
+  if (!g_editOldProc) {
+    g_editOutcome = EDIT_FAILED;
+    DestroyWindow(edit);
+    g_editHwnd = nullptr;
+    g_textEditing = false;
+    DeleteObject(g_editFont);
+    g_editFont = nullptr;
+    return {};
+  }
   RefreshEditBackground(edit);
-  UpdateEditSize(edit);
+  if (!UpdateEditSize(edit)) {
+    RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+  }
+  const int initLen = GetWindowTextLengthW(edit);
+  SendMessageW(edit, EM_SETSEL, (WPARAM)initLen, (LPARAM)initLen);
 
   SetFocus(edit);
-  g_editText.clear();
   MSG msg{};
-  while (!g_editDone && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+  while (!g_editDone && IsWindow(edit)) {
+    const BOOL result = GetMessageW(&msg, nullptr, 0, 0);
+    if (result <= 0) {
+      if (!result) PostQuitMessage((int)msg.wParam);
+      break;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
   if (IsWindow(edit)) {
-    CaptureEditText(edit);
+    g_editDone = true;
     DestroyWindow(edit);
   }
+  if (g_editOutcome == EDIT_PENDING) g_editOutcome = EDIT_FAILED;
+  g_editHwnd = nullptr;
   g_textEditing = false;
   DestroyEditBackground();
   if (g_editFont) { DeleteObject(g_editFont); g_editFont = nullptr; }
-  if (owner && IsWindow(owner)) {
+  if (!g_editExternalFocusLoss && owner && IsWindow(owner)) {
     SetForegroundWindow(owner);
     SetFocus(owner);
   }
-  if (!g_editDone) return {};
+  if (g_editOutcome != EDIT_COMMITTED) return {};
   return g_editText;
 }
 
@@ -4823,7 +5319,16 @@ static void PickColorAtCursor() {
 
 // ------------------------------------------------------------------
 static void ActivateTool(int tool);
-
+static void ChangeTextSize(int delta) {
+  Op* op = SelectedText();
+  g_textSize = ClampInt((op ? op->fontSize : g_textSize) + delta, 12, 72);
+  if (op && op->fontSize != g_textSize) {
+    PushHistory();
+    op->fontSize = g_textSize;
+    FitTextOpBox(*op, op->manualWidth != 0);
+  }
+  SavePrefs();
+}
 static void ApplyStyleHit(int index) {
   if (index < 0 || index >= (int)g_styleHits.size()) return;
   const StyleHit& hit = g_styleHits[index];
@@ -4854,13 +5359,24 @@ static void ApplyStyleHit(int index) {
       }
       SavePrefs();
       break;
-    case ST_BRUSH:
-      if (g_tool == TOOL_MOSAIC || g_tool == TOOL_BLUR) g_regionShape = 2;
-      if (g_tool == TOOL_MOSAIC) g_mosaicBrush = hit.value;
-      else if (g_tool == TOOL_BLUR) g_blurBrush = hit.value;
+    case ST_BRUSH: {
+      const Op* px = SelectedPixelOp();
+      if (px && px->shape != 2) break;
+      const int st = StyleTool();
+      if (st == TOOL_MOSAIC || st == TOOL_BLUR) g_regionShape = 2;
+      if (st == TOOL_MOSAIC) g_mosaicBrush = hit.value;
+      else if (st == TOOL_BLUR) g_blurBrush = hit.value;
       else g_eraserBrush = hit.value;
+      if (px) {
+        Op& op = g_ops[g_selectedOp];
+        if (op.width != hit.value) {
+          PushHistory();
+          op.width = hit.value;
+        }
+      }
       SavePrefs();
       break;
+    }
     case ST_STRENGTH: {
       g_blurStrength = ClampInt(hit.value, 2, 32);
       if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
@@ -4871,30 +5387,52 @@ static void ApplyStyleHit(int index) {
       SavePrefs();
       break;
     }
-    case ST_SHAPE:
+    case ST_SHAPE: {
       // Region modes: freehand brush and rectangle
-      g_regionShape = (g_regionShape == 0) ? 2 : 0;
+      const Op* px = SelectedPixelOp();
+      const int curShape = px ? px->shape : g_regionShape;
+      const int nextShape = (curShape == 0) ? 2 : 0;
+      g_regionShape = nextShape;
       SetToast(g_regionShape == 0 ? L"矩形区域" : L"自由涂抹");
-      if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
-          (g_ops[g_selectedOp].type == TOOL_MOSAIC || g_ops[g_selectedOp].type == TOOL_BLUR)) {
-        PushHistory();
-        g_ops[g_selectedOp].shape = g_regionShape;
+      if (px) {
+        Op& op = g_ops[g_selectedOp];
+        if (nextShape == 0 && op.shape == 2) {
+          const RECT bounds = OpBounds(op);
+          if (bounds.right > bounds.left && bounds.bottom > bounds.top) {
+            PushHistory();
+            op.shape = 0;
+            op.box = bounds;
+            op.points.clear();
+          }
+        } else if (nextShape == 2 && op.shape == 0) {
+          // 矩形像素块无手绘轨迹，保持原矩形不变并切到该工具的自由涂抹模式以继续绘制
+          const int toolType = op.type;
+          g_pixelTool = toolType;
+          ActivateTool(toolType);
+        }
       }
       SavePrefs();
       break;
+    }
     case ST_PIXELKIND: {
-      const int target = (g_tool == TOOL_MOSAIC) ? TOOL_BLUR : TOOL_MOSAIC;
+      const int st = StyleTool();
+      const int target = (st == TOOL_MOSAIC) ? TOOL_BLUR : TOOL_MOSAIC;
       int keep = -1;
       if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
           (g_ops[g_selectedOp].type == TOOL_MOSAIC || g_ops[g_selectedOp].type == TOOL_BLUR)) {
-        PushHistory();
-        g_ops[g_selectedOp].type = target;
-        g_ops[g_selectedOp].block = (target == TOOL_BLUR) ? g_blurStrength : g_mosaicBlock;
+        if (g_ops[g_selectedOp].type != target) {
+          PushHistory();
+          g_ops[g_selectedOp].type = target;
+          g_ops[g_selectedOp].block = (target == TOOL_BLUR) ? g_blurStrength : g_mosaicBlock;
+        }
         keep = g_selectedOp;
       }
       g_pixelTool = target;
-      ActivateTool(target);
-      g_selectedOp = keep;
+      if (g_tool != TOOL_SELECT) {
+        ActivateTool(target);
+        g_selectedOp = keep;
+      }
+      SavePrefs();
       Render();
       break;
     }
@@ -4905,18 +5443,13 @@ static void ApplyStyleHit(int index) {
       if (onOp) {
         PushHistory();
         g_ops[g_selectedOp].bold = g_textBold;
+        FitTextOpBox(g_ops[g_selectedOp], g_ops[g_selectedOp].manualWidth != 0);
       }
       SavePrefs();
       break;
     }
     case ST_FONT:
-      if (hit.value == 0) g_textSize = std::max(12, g_textSize - 2);
-      else if (hit.value == 1) g_textSize = std::min(72, g_textSize + 2);
-      if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() && g_ops[g_selectedOp].type == TOOL_TEXT) {
-        PushHistory();
-        g_ops[g_selectedOp].fontSize = g_textSize;
-      }
-      SavePrefs();
+      if (hit.value == 0 || hit.value == 1) ChangeTextSize(hit.value ? 2 : -2);
       break;
     case ST_RADIUS: {
       g_penRadius = hit.value;
@@ -4945,7 +5478,7 @@ static void ApplyStyleHit(int index) {
       break;
     }
     case ST_OUTLINE: {
-      g_textOutline = g_textOutline ? 0 : 1;
+      g_textOutline = (SelectedText() ? SelectedText()->hasOutline : g_textOutline) ? 0 : 1;
       const bool onOp = g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
                         g_ops[g_selectedOp].type == TOOL_TEXT;
       if (onOp) {
@@ -4958,7 +5491,7 @@ static void ApplyStyleHit(int index) {
       break;
     }
     case ST_BG: {
-      g_textBg = g_textBg ? 0 : 1;
+      g_textBg = (SelectedText() ? SelectedText()->hasBg : g_textBg) ? 0 : 1;
       const bool onOp = g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
                         g_ops[g_selectedOp].type == TOOL_TEXT;
       if (onOp) {
@@ -4989,6 +5522,7 @@ static void ApplyStyleHit(int index) {
 }
 
 static void ActivateTool(int tool) {
+  if (g_drawing) return;
   g_tool = tool;
   g_selectedOp = -1;
   SavePrefs();
@@ -4996,13 +5530,28 @@ static void ActivateTool(int tool) {
 
 static void ToolbarAction(int kind) {
   if (kind == B_SHAPE) {
-    g_regionShape = (g_regionShape == 0) ? 2 : 0;
+    const Op* px = SelectedPixelOp();
+    const int curShape = px ? px->shape : g_regionShape;
+    const int nextShape = (curShape == 0) ? 2 : 0;
+    g_regionShape = nextShape;
     SetToast(g_regionShape == 0 ? L"矩形区域" : L"自由涂抹");
-    if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
-        (g_ops[g_selectedOp].type == TOOL_MOSAIC || g_ops[g_selectedOp].type == TOOL_BLUR)) {
-      PushHistory();
-      g_ops[g_selectedOp].shape = g_regionShape;
+    if (px) {
+      Op& op = g_ops[g_selectedOp];
+      if (nextShape == 0 && op.shape == 2) {
+        const RECT bounds = OpBounds(op);
+        if (bounds.right > bounds.left && bounds.bottom > bounds.top) {
+          PushHistory();
+          op.shape = 0;
+          op.box = bounds;
+          op.points.clear();
+        }
+      } else if (nextShape == 2 && op.shape == 0) {
+        const int toolType = op.type;
+        g_pixelTool = toolType;
+        ActivateTool(toolType);
+      }
     }
+    SavePrefs();
     Render();
     return;
   }
@@ -5129,8 +5678,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (ApplyProbeResult()) Render();
       return 0;
     }
-
+    case WM_APP + 8:
+      ToolbarAction((int)wp);
+      return 0;
+    case WM_APP + 9:
+      LayoutToolbar();
+      for (int i = 0; i < (int)g_styleHits.size(); ++i) {
+        if (g_styleHits[i].kind == (int)wp && g_styleHits[i].value == (int)lp) {
+          ApplyStyleHit(i);
+          Render();
+          break;
+        }
+      }
+      return 0;
     case WM_LBUTTONDOWN: {
+      if (g_textEditing && g_editHwnd && IsWindow(g_editHwnd)) {
+        const int button = g_toolbarVisible ? HitButton(p) : -1;
+        const int style = g_toolbarVisible ? HitStyle(p) : -1;
+        if (button >= 0) PostMessageW(hwnd, WM_APP + 8, g_buttonRects[button].kind, 0);
+        else if (style >= 0) PostMessageW(hwnd, WM_APP + 9, g_styleHits[style].kind, g_styleHits[style].value);
+        FinishTextEdit(g_editHwnd, false);
+        return 0;
+      }
       LayoutToolbar();
       Dbg("DOWN p=%d,%d sel=%d toolbar=%d card=%d,%d,%d,%d btn=%d style=%d",
           p.x, p.y, g_hasSelection ? 1 : 0, g_toolbarVisible ? 1 : 0,
@@ -5160,14 +5729,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int style = HitStyle(p);
         if (style >= 0 && g_styleHits[style].kind == ST_SLIDER) {
           g_sliderDrag = true;
+          g_sliderPushedHistory = false;
           g_sliderRect = g_styleHits[style].rect;
           const int span = g_sliderRect.right - g_sliderRect.left - 4;
           int value = 2 + (int)std::lround((p.x - (g_sliderRect.left + 2)) * 30.0 / std::max(1, span));
           value = ClampInt(value, 2, 32);
-          if (g_tool == TOOL_BLUR) g_blurStrength = value; else g_mosaicBlock = value;
+          const int st = StyleTool();
+          if (st == TOOL_BLUR) g_blurStrength = value; else g_mosaicBlock = value;
           if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
               (g_ops[g_selectedOp].type == TOOL_MOSAIC || g_ops[g_selectedOp].type == TOOL_BLUR)) {
-            g_ops[g_selectedOp].block = value;
+            if (g_ops[g_selectedOp].block != value) {
+              PushHistory();
+              g_sliderPushedHistory = true;
+              g_ops[g_selectedOp].block = value;
+            }
           }
           SetCapture(hwnd);
           Render();
@@ -5238,7 +5813,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) {
           const POINT rh = RotateHandlePos(g_ops[g_selectedOp]);
           if (std::abs(p.x - rh.x) <= 9 && std::abs(p.y - rh.y) <= 9) {
-            PushHistory();
+            g_opChanged = false;
             g_rotatingOp = true;
             g_origOp = g_ops[g_selectedOp];
             const RECT b = OpBounds(g_origOp);
@@ -5250,7 +5825,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           }
           const int oh = HitOpHandle(p, g_ops[g_selectedOp]);
           if (oh) {
-            PushHistory();
+            g_opChanged = false;
             g_resizingOp = true;
             g_opResizeEdge = oh;
             g_origOp = g_ops[g_selectedOp];
@@ -5262,7 +5837,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (selHit == 1) {
           const int op = FindOpAt(p);
           if (op >= 0) {
-            PushHistory();
+            g_opChanged = false;
             g_selectedOp = op;
             g_movingOp = true;
             g_opStart = p;
@@ -5289,7 +5864,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           UpdateMouseUi(p);
           Render();
           const std::wstring text = EditTextAt(hwnd, p, L"", g_textSize, g_drawColor, g_textBold != 0);
-          if (!text.empty()) {
+          if (g_editOutcome == EDIT_COMMITTED && text.find_first_not_of(L" \t\r\n") != std::wstring::npos) {
             Op op;
             op.type = TOOL_TEXT;
             op.points.push_back(p);
@@ -5302,6 +5877,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             op.hasBg = g_textBg;
             op.bgColor = g_textBgColor;
             op.box = g_editRect;
+            FitTextOpBox(op, false, false, &g_editBounds);
             PushHistory();
             g_ops.push_back(op);
             g_selectedOp = (int)g_ops.size() - 1;
@@ -5314,9 +5890,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           Op op;
           op.type = TOOL_NUMBER;
           op.points.push_back(p);
-          op.width = ++g_number;
-          op.color = g_drawColor;
           PushHistory();
+          op.seqNum = ++g_number;
+          op.color = g_drawColor;
           g_ops.push_back(op);
           Render();
           return 0;
@@ -5324,7 +5900,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_tool == TOOL_MOSAIC || g_tool == TOOL_BLUR) {
           const int hitOp = FindOpAt(p);
           if (hitOp >= 0 && g_ops[hitOp].type == g_tool) {
-            PushHistory();
+            g_opChanged = false;
             g_selectedOp = hitOp;
             g_movingOp = true;
             g_opStart = p;
@@ -5340,18 +5916,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           g_draft = Op();
           g_draft.type = TOOL_ERASER;
           g_draft.points.push_back(p);
-          const int hitOp = FindOpAt(p);
-          if (hitOp >= 0) {
-            PushHistory();
-            g_eraserPushedHistory = true;
-            g_ops.erase(g_ops.begin() + hitOp);
-            g_selectedOp = -1;
-          }
+          EraseStroke(p, p);
           SetCapture(hwnd);
           Render();
           return 0;
         }
         g_drawing = true;
+        g_start = p;
         ResetDraftSurface();
         g_draft = Op();
         g_draft.type = g_tool;
@@ -5414,10 +5985,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const int span = g_sliderRect.right - g_sliderRect.left - 4;
         int value = 2 + (int)std::lround((p.x - (g_sliderRect.left + 2)) * 30.0 / std::max(1, span));
         value = ClampInt(value, 2, 32);
-        if (g_tool == TOOL_BLUR) g_blurStrength = value; else g_mosaicBlock = value;
+        const int st = StyleTool();
+        if (st == TOOL_BLUR) g_blurStrength = value; else g_mosaicBlock = value;
         if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() &&
             (g_ops[g_selectedOp].type == TOOL_MOSAIC || g_ops[g_selectedOp].type == TOOL_BLUR)) {
-          g_ops[g_selectedOp].block = value;
+          if (g_ops[g_selectedOp].block != value) {
+            if (!g_sliderPushedHistory) {
+              PushHistory();
+              g_sliderPushedHistory = true;
+            }
+            g_ops[g_selectedOp].block = value;
+          }
         }
         Render();
         return 0;
@@ -5430,13 +6008,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int value = g_rotateStartAngle + (int)std::lround(deg);
         if (ShiftDown()) value = (int)(std::lround(value / 15.0) * 15);
         value = ((value % 360) + 360) % 360;
+        if (!g_opChanged && value != g_origOp.angle) { PushHistory(); g_opChanged = true; }
         g_ops[g_selectedOp].angle = value;
         Render();
         return 0;
       }
       if (g_resizingOp && g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) {
         POINT sp = SnapPoint(p, true);
-        g_ops[g_selectedOp] = ResizeOp(g_origOp, g_opOrigBounds, g_opResizeEdge, sp);
+        Op resized = ResizeOp(g_origOp, g_opOrigBounds, g_opResizeEdge, sp);
+        if (resized.type == TOOL_TEXT) {
+          if (resized.box.left != g_origOp.box.left || resized.box.right != g_origOp.box.right)
+            resized.manualWidth = 1;
+          FitTextOpBox(resized, true, true, nullptr, g_opResizeEdge);
+        }
+        if (!g_opChanged && HashSingleOp(resized) != HashSingleOp(g_origOp)) {
+          PushHistory();
+          g_opChanged = true;
+        }
+        g_ops[g_selectedOp] = std::move(resized);
         Render();
         return 0;
       }
@@ -5447,6 +6036,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (ShiftDown()) {
           if (std::abs(dx) > std::abs(dy)) dy = 0; else dx = 0;
         }
+        if (!g_opChanged && !dx && !dy) return 0;
         if (!AltDown()) {
           const RECT base = OpBounds(g_origOp);
           RECT target{ base.left + dx, base.top + dy, base.right + dx, base.bottom + dy };
@@ -5462,6 +6052,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else {
           ClearGuides();
         }
+        if (!g_opChanged && (dx || dy)) { PushHistory(); g_opChanged = true; }
         TranslateOp(moved, dx, dy);
         g_ops[g_selectedOp] = moved;
         Render();
@@ -5469,15 +6060,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (g_drawing) {
         if (g_tool == TOOL_ERASER && g_eraserMode == 0) {
-          const int hitOp = FindOpAt(p);
-          if (hitOp >= 0) {
-            if (!g_eraserPushedHistory) {
-              PushHistory();
-              g_eraserPushedHistory = true;
-            }
-            g_ops.erase(g_ops.begin() + hitOp);
-            g_selectedOp = -1;
-          }
+          EraseStroke(g_draft.points.back(), p);
+          g_draft.points.back() = p;
           Render();
           return 0;
         }
@@ -5488,7 +6072,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_draft.points.push_back(p);
           }
         } else {
-          const POINT start = g_draft.points[0];
+          const POINT start = g_start;
           int dx = p.x - start.x;
           int dy = p.y - start.y;
           if (g_tool == TOOL_LINE || g_tool == TOOL_ARROW) {
@@ -5500,8 +6084,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               dy = (int)std::lround(std::sin(snapped) * len);
             }
             g_draft.points.resize(2);
+            g_draft.points[0] = AltDown() ? POINT{start.x - dx, start.y - dy} : start;
             g_draft.points[1] = { start.x + dx, start.y + dy };
-            g_draft.box = NormalizedBox({ start.x, start.y, start.x + dx, start.y + dy });
+            g_draft.box = NormalizedBox({g_draft.points[0].x, g_draft.points[0].y, start.x + dx, start.y + dy});
           } else {
             if (ShiftDown()) {
               const int side = std::max(std::abs(dx), std::abs(dy));
@@ -5572,7 +6157,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // close to its bounds), magnetically snap to the whole window even if the drag
         // started slightly outside the window border.
         if (!AltDown() && !g_snapDisabled && g_snapEdges && g_snapWindowPx > 0) {
-          auto trySnapWholeWindow = [&](const RECT& w) -> bool {
+          auto trySnapWholeWindow = [&](RECT w) -> bool {
+            w = ClipScreen(w);
             const int ww = (int)(w.right - w.left), wh = (int)(w.bottom - w.top);
             if (ww <= 48 || wh <= 48) return false;
             const int margin = ScaleSnap(28, SnapScale(p));
@@ -5628,6 +6214,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           (int)g_selection.right, (int)g_selection.bottom, g_pressedHoverValid ? 1 : 0, g_drawing ? 1 : 0);
       if (g_sliderDrag) {
         g_sliderDrag = false;
+        g_sliderPushedHistory = false;
         ReleaseCapture();
         SavePrefs();
         Render();
@@ -5654,7 +6241,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (g_drawing) {
         g_drawing = false;
         ReleaseCapture();
-        if (g_tool == TOOL_ERASER) {
+        if (g_draft.type == TOOL_ERASER) {
+          if (g_eraserMode == 0 && !g_draft.points.empty()) EraseStroke(g_draft.points.back(), p);
           if (g_eraserMode == 1) {
             const RECT ebox = NormalizedBox(g_draft.box);
             bool changed = false;
@@ -5676,15 +6264,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           Render();
           return 0;
         }
-        if (g_tool == TOOL_PEN || g_tool == TOOL_HIGHLIGHT || g_tool == TOOL_MOSAIC || g_tool == TOOL_BLUR) {
+        if (g_draft.type == TOOL_PEN || g_draft.type == TOOL_HIGHLIGHT ||
+            ((g_draft.type == TOOL_MOSAIC || g_draft.type == TOOL_BLUR) && g_draft.shape == 2)) {
           if (g_draft.points.size() >= 2) {
             PushHistory();
             g_ops.push_back(g_draft);
           }
-        } else {
+        } else if (g_draft.points.size() >= 2) {
           const int w = std::abs(g_draft.points[1].x - g_draft.points[0].x);
           const int h = std::abs(g_draft.points[1].y - g_draft.points[0].y);
-          if (w > 2 || h > 2) {
+          const bool linear = (g_draft.type == TOOL_LINE || g_draft.type == TOOL_ARROW);
+          if (linear ? (w > 2 || h > 2) : (w > 2 && h > 2)) {
             g_draft.box = NormalizedBox({ g_draft.points[0].x, g_draft.points[0].y,
                                           g_draft.points[1].x, g_draft.points[1].y });
             PushHistory();
@@ -5697,6 +6287,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (g_dragMode == 2 || g_dragMode == 3) {
         g_dragMode = 0;
+        RememberSelection();
+        SavePrefs();
         ReleaseCapture();
         Render();
         return 0;
@@ -5712,10 +6304,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           SelectRect(g_pressedHover);
         } else {
           SelectRect(g_selection);
-          g_lastSel = g_selection;
-          g_hasLastSel = true;
-          SavePrefs();
         }
+        SavePrefs();
         g_pressedHoverValid = false;
         BuildSnapPool();
         g_ops.clear();
@@ -5754,31 +6344,48 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (!CtrlDown()) return 0;
       const int step = delta > 0 ? 1 : -1;
+      if (SelectedText()) {
+        ChangeTextSize(step * 2);
+        SetToast(L"字号 " + std::to_wstring(g_textSize));
+        Render();
+        return 0;
+      }
+      if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size() && g_ops[g_selectedOp].type == TOOL_NUMBER) return 0;
+      if (const Op* px = SelectedPixelOp()) {
+        if (px->shape != 2) return 0;
+      }
+      const int st = StyleTool();
+      Op* selOp = (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) ? &g_ops[g_selectedOp] : nullptr;
       std::wstring label = L"粗细";
-      if (g_tool == TOOL_TEXT) {
+      int value = g_drawWidth;
+      if (st == TOOL_TEXT) {
         g_textSize = ClampInt(g_textSize + step * 2, 12, 72);
+        value = g_textSize;
         label = L"字号";
-      } else if (g_tool == TOOL_MOSAIC) {
-        g_mosaicBrush = ClampInt(g_mosaicBrush + step * 4, 4, 96);
+      } else if (st == TOOL_MOSAIC) {
+        const int base = (selOp && selOp->width > 0) ? selOp->width : g_mosaicBrush;
+        g_mosaicBrush = ClampInt(base + step * 4, 4, 96);
+        value = g_mosaicBrush;
         label = L"马赛克";
-      } else if (g_tool == TOOL_BLUR) {
-        g_blurBrush = ClampInt(g_blurBrush + step * 4, 4, 96);
+      } else if (st == TOOL_BLUR) {
+        const int base = (selOp && selOp->width > 0) ? selOp->width : g_blurBrush;
+        g_blurBrush = ClampInt(base + step * 4, 4, 96);
+        value = g_blurBrush;
         label = L"模糊";
-      } else if (g_tool == TOOL_ERASER) {
+      } else if (st == TOOL_ERASER) {
         g_eraserBrush = ClampInt(g_eraserBrush + step * 4, 4, 96);
+        value = g_eraserBrush;
         label = L"橡皮擦";
       } else {
-        g_drawWidth = ClampInt(g_drawWidth + step, 1, 16);
+        const int base = (selOp && selOp->width > 0) ? selOp->width : g_drawWidth;
+        g_drawWidth = ClampInt(base + step, 1, 16);
+        value = g_drawWidth;
       }
-      const int value = (g_tool == TOOL_TEXT) ? g_textSize
-                       : (g_tool == TOOL_MOSAIC) ? g_mosaicBrush
-                       : (g_tool == TOOL_BLUR) ? g_blurBrush
-                       : (g_tool == TOOL_ERASER) ? g_eraserBrush : g_drawWidth;
-      if (g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) {
-        PushHistory();
-        Op& op = g_ops[g_selectedOp];
-        if (op.type == TOOL_TEXT) op.fontSize = g_textSize;
-        else op.width = value;
+      if (selOp) {
+        if (selOp->width != value) {
+          PushHistory();
+          selOp->width = value;
+        }
       }
       SavePrefs();
       SetToast(label + L" " + std::to_wstring(value));
@@ -5787,6 +6394,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_RBUTTONUP:
+      if (g_textEditing && g_editHwnd && IsWindow(g_editHwnd)) {
+        FinishTextEdit(g_editHwnd, false);
+        return 0;
+      }
       if (g_drawing) {
         g_drawing = false;
         g_draft = Op();
@@ -5805,6 +6416,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
       HandleKey(wp);
       return 0;
+
+    case WM_COMMAND: {
+      if (g_textEditing && g_editHwnd && (HWND)lp == g_editHwnd) {
+        const WORD code = HIWORD(wp);
+        if (code == EN_CHANGE) {
+          if (!UpdateEditSize(g_editHwnd)) {
+            RedrawWindow(g_editHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+          }
+        }
+      }
+      return 0;
+    }
 
     case WM_CTLCOLOREDIT: {
       HDC dc = (HDC)wp;
@@ -5843,6 +6466,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static void HandleKey(WPARAM key) {
+  if (g_drawing && !CtrlDown() && key >= 'A' && key <= 'Z') return;
   const bool ctrl = CtrlDown();
   const bool shift = ShiftDown();
 
@@ -5854,7 +6478,7 @@ static void HandleKey(WPARAM key) {
     for (int i = 0; i < TOOL_COUNT; ++i) {
       const wchar_t k = g_toolKeys[i];
       if (!k) continue;
-      if (key == (WPARAM)towupper(k) || key == (WPARAM)towlower(k)) {
+      if (key == (WPARAM)towupper(k)) {
         ActivateTool(i);
         Render();
         return;
@@ -5928,7 +6552,6 @@ static void HandleKey(WPARAM key) {
         Render();
         return;
       }
-      if (!ctrl) { ActivateTool(TOOL_SELECT); Render(); return; }
       break;
     case VK_OEM_4:    // [
     case VK_OEM_6: {  // ]
@@ -5989,7 +6612,6 @@ static void HandleKey(WPARAM key) {
       break;
     case 'O':
       if (ctrl && g_hasSelection) { RequestAction("ocr"); return; }
-      if (!ctrl) { ActivateTool(TOOL_ELLIPSE); Render(); return; }
       break;
     case 'R':
       if (ctrl && g_selectedOp >= 0 && g_selectedOp < (int)g_ops.size()) {
@@ -5998,29 +6620,17 @@ static void HandleKey(WPARAM key) {
         Render();
         return;
       }
-      if (!ctrl) { ActivateTool(TOOL_RECT); Render(); return; }
       break;
     case 'A':
       if (ctrl) { SelectRect({ 0, 0, g_width, g_height }); Render(); return; }
-      ActivateTool(TOOL_ARROW);
-      Render();
-      return;
-    case 'L': ActivateTool(TOOL_LINE); Render(); return;
-    case 'P': ActivateTool(TOOL_PEN); Render(); return;
-    case 'H': ActivateTool(TOOL_HIGHLIGHT); Render(); return;
-    case 'T': ActivateTool(TOOL_TEXT); Render(); return;
+      break;
     case 'M':
       if (ctrl) {
         g_kindMenuOpen = !g_kindMenuOpen;
         Render();
         return;
       }
-      ActivateTool(TOOL_MOSAIC);
-      Render();
-      return;
-    case 'B': ActivateTool(TOOL_BLUR); Render(); return;
-    case 'E': ActivateTool(TOOL_ERASER); Render(); return;
-    case 'N': ActivateTool(TOOL_NUMBER); Render(); return;
+      break;
     case VK_LEFT:
     case VK_RIGHT:
     case VK_UP:
@@ -6050,8 +6660,9 @@ static void HandleKey(WPARAM key) {
         r.top = ClampInt((int)r.top + dy, 0, g_height - h);
         r.right = r.left + w;
         r.bottom = r.top + h;
-        g_selection = r;
+        SelectRect(r);
       }
+      SavePrefs();
       Render();
       return;
     }
@@ -6093,6 +6704,8 @@ static DWORD SaveBmp(const fs::path& path, const uint8_t* pixels, int width, int
 }
 
 static bool ExportCrop(fs::path& path, int width, int height, int left, int top) {
+  if (width <= 0 || height <= 0 || left < 0 || top < 0 ||
+      left > g_width - width || top > g_height - height) return false;
   std::vector<uint8_t> crop((size_t)width * height * 4);
   for (int y = 0; y < height; ++y) {
     memcpy(crop.data() + (size_t)y * width * 4,
@@ -6108,7 +6721,7 @@ static bool ExportCrop(fs::path& path, int width, int height, int left, int top)
   bmi.bmiHeader.biCompression = BI_RGB;
   void* cropBits = nullptr;
   HBITMAP cropBitmap = CreateDIBSection(g_screen, &bmi, DIB_RGB_COLORS, &cropBits, nullptr, 0);
-  if (!cropBitmap || !cropBits) return false;
+  if (!cropBitmap || !cropBits) { if (cropBitmap) DeleteObject(cropBitmap); return false; }
   memcpy(cropBits, crop.data(), crop.size());
   //  alpha GDI+
   {
@@ -6117,24 +6730,30 @@ static bool ExportCrop(fs::path& path, int width, int height, int left, int top)
   }
 
   HDC cropDc = CreateCompatibleDC(g_screen);
+  if (!cropDc) { DeleteObject(cropBitmap); return false; }
   HGDIOBJ old = SelectObject(cropDc, cropBitmap);
+  if (!old || old == HGDI_ERROR) { DeleteDC(cropDc); DeleteObject(cropBitmap); return false; }
+  bool rendered = false;
   {
     Graphics g(cropDc);
-    g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-    g_painter = { (uint8_t*)cropBits, width, height, left, top, { left, top, left + width, top + height } };
-    GraphicsState st = g.Save();
-    g.TranslateTransform((REAL)-left, (REAL)-top);
-    g.SetClip(RectF((REAL)left, (REAL)top, (REAL)width, (REAL)height));
-    for (const Op& op : g_ops) DrawOp(g, op);
-    g.ResetClip();
-    g.Restore(st);
-    g.Flush(FlushIntentionSync);
+    if (g.GetLastStatus() == Ok) {
+      g.SetSmoothingMode(SmoothingModeAntiAlias);
+      g.SetPixelOffsetMode(PixelOffsetModeHalf);
+      g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+      g_painter = { (uint8_t*)cropBits, width, height, left, top, { left, top, left + width, top + height } };
+      GraphicsState st = g.Save();
+      g.TranslateTransform((REAL)-left, (REAL)-top);
+      g.SetClip(RectF((REAL)left, (REAL)top, (REAL)width, (REAL)height));
+      for (const Op& op : g_ops) DrawOp(g, op);
+      g.ResetClip();
+      g.Restore(st);
+      g.Flush(FlushIntentionSync);
+      rendered = g.GetLastStatus() == Ok;
+    }
   }
   SelectObject(cropDc, old);
   DeleteDC(cropDc);
-
+  if (!rendered) { DeleteObject(cropBitmap); return false; }
   uint8_t* out = (uint8_t*)cropBits;
   for (size_t i = 3; i < crop.size(); i += 4) out[i] = 255;
 
@@ -6296,8 +6915,29 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   if (g_cliDelayMs > 0 && !selftest && !warm) Sleep((DWORD)g_cliDelayMs);
-  CaptureScreen();
-  if (!g_bits) return 1;
+  auto shutdown = [&]() {
+    for (auto& item : g_fontCache) delete item.font;
+    g_fontCache.clear();
+    delete g_fontFamily;
+    for (auto* bmp : g_iconBitmaps) delete bmp;
+    DestroyToolbarCache();
+    DestroyEditBackground();
+    if (g_cacheDc) DeleteDC(g_cacheDc);
+    if (g_cacheBmp) DeleteObject(g_cacheBmp);
+    if (g_draftDc) DeleteDC(g_draftDc);
+    if (g_draftBmp) DeleteObject(g_draftBmp);
+    if (g_srcDc) DeleteDC(g_srcDc);
+    if (g_srcBitmap) DeleteObject(g_srcBitmap);
+    if (g_mem) DeleteDC(g_mem);
+    if (g_bitmap) DeleteObject(g_bitmap);
+    if (g_screen) ReleaseDC(nullptr, g_screen);
+    GdiplusShutdown(gdiToken);
+  };
+  if (!CaptureScreen()) {
+    shutdown();
+    puts("{\"ok\":false,\"error\":\"capture failed\"}");
+    return 1;
+  }
 
   //
   POINT cursorPoint{};
@@ -6333,7 +6973,7 @@ int wmain(int argc, wchar_t** argv) {
     }
   };
   EnumDisplayMonitors(nullptr, nullptr, MonitorCreate::Proc, 0);
-  if (g_surfaces.empty()) return 1;
+  if (g_surfaces.empty()) { shutdown(); return 1; }
   g_overlayHwnd = g_surfaces.front().hwnd;
   g_probeWnd.store(g_overlayHwnd);
 
@@ -6360,8 +7000,6 @@ int wmain(int argc, wchar_t** argv) {
     if (hasInitial) {
       SelectRect(initial);
       g_hoverVisible = false;
-      g_lastSel = g_selection;
-      g_hasLastSel = true;
       BuildSnapPool();
       LayoutToolbar();
     }
@@ -6397,19 +7035,6 @@ int wmain(int argc, wchar_t** argv) {
     else CancelCapture();
   }
 
-  auto shutdown = [&]() {
-    if (g_srcDc) {
-      SelectObject(g_srcDc, g_srcOld);
-      DeleteObject(g_srcBitmap);
-      DeleteDC(g_srcDc);
-      g_srcDc = nullptr;
-    }
-    SelectObject(g_mem, g_oldBitmap);
-    DeleteObject(g_bitmap);
-    DeleteDC(g_mem);
-    ReleaseDC(nullptr, g_screen);
-    GdiplusShutdown(gdiToken);
-  };
 
   //
 //  JSON
@@ -6453,13 +7078,36 @@ int wmain(int argc, wchar_t** argv) {
     blur.block = 12;
     for (int i = 0; i <= 20; ++i) blur.points.push_back({ 40 + i * 12, 190 + i * 2 });
     g_ops.push_back(blur);
+    // Cover off-screen selection, text bounds, hit testing and history without desktop input.
+    const RECT clipped = ClipScreen({-100, -100, g_width + 100, g_height + 100});
+    bool checks = clipped.left == 0 && clipped.top == 0 &&
+                  clipped.right == g_width && clipped.bottom == g_height;
+    const auto sig = OpsSignature();
+    ++g_ops.back().points[1].x;
+    checks = checks && sig != OpsSignature();
+    --g_ops.back().points[1].x;
+    Op sample = text;
+    sample.angle = 90;
+    checks = checks && HitOp(sample, {150, 110}) && !HitOp(sample, {200, 60});
+    sample.manualWidth = 1;
+    const RECT limit{90, 45, 160, 105};
+    FitTextOpBox(sample, true, true, &limit);
+    checks = checks && sample.box.left >= limit.left && sample.box.top >= limit.top &&
+             sample.box.right <= limit.right && sample.box.bottom <= limit.bottom &&
+             !IsRectEmpty(&sample.box);
+    PushHistory();
+    ++g_number;
+    UndoOp();
+    checks = checks && g_number == 0;
+    RedoOp();
+    checks = checks && g_number == 1;
     Render();
 
     fs::path path = fs::temp_directory_path() /
       (L"qidian-native-selftest-" + std::to_wstring(GetCurrentProcessId()) + L".bmp");
-    const bool ok = ExportCrop(path, w, h, 20, 20);
-    printf("{\"ok\":%s,\"check\":true,\"path\":\"%s\",\"width\":%d,\"height\":%d}\n",
-           ok ? "true" : "false", JsonEscape(Utf8(path.wstring())).c_str(), w, h);
+    const bool ok = checks && ExportCrop(path, w, h, 20, 20);
+    printf("{\"ok\":%s,\"check\":%s,\"path\":\"%s\",\"width\":%d,\"height\":%d}\n",
+           ok ? "true" : "false", checks ? "true" : "false", JsonEscape(Utf8(path.wstring())).c_str(), w, h);
     fflush(stdout);
     DestroySurfaces();
     shutdown();
@@ -6491,6 +7139,8 @@ int wmain(int argc, wchar_t** argv) {
   if (g_canceled || !g_hasSelection) {
     printf("{\"ok\":false,\"canceled\":true}\n");
   } else {
+    RememberSelection();
+    SavePrefs();
     const int left = ClampInt((int)g_selection.left, 0, g_width - 1);
     const int top = ClampInt((int)g_selection.top, 0, g_height - 1);
     const int right = ClampInt((int)g_selection.right, left + 1, g_width);

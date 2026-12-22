@@ -1,5 +1,7 @@
 'use strict';
 
+const { fileURLToPath } = require('url');
+const { pluginPath } = require('./plugin-manager');
 const path = require('path');
 const { BrowserWindow, shell, nativeImage } = require('electron');
 
@@ -7,8 +9,13 @@ class PluginWindows {
   constructor({ settings, onChanged }) {
     this.settings = settings;
     this.onChanged = onChanged;
+    this.owners = new Map();
     this.wins = new Map();
     this.preload = path.join(__dirname, '..', 'preload', 'plugin-host.js');
+  }
+
+  getPluginIdByWebContents(wc) {
+    return this.owners.get(wc.id);
   }
 
   buildPaths() {
@@ -27,6 +34,7 @@ class PluginWindows {
   }
 
   createWindow(plugin, hideUntilReady = false) {
+    const entry = pluginPath(plugin.base, plugin.main);
     const savedAll = this.settings.get('pluginWindows', {}) || {};
     const saved = plugin.startHidden ? {} : (savedAll[plugin.id] || {});
     const width = Math.max(420, saved.width || plugin.width || 1040);
@@ -70,8 +78,21 @@ class PluginWindows {
     win.setMenu(null);
     win.setMenuBarVisibility(false);
 
+    const wcId = win.webContents.id;
+    win.webContents.once('destroyed', () => this.owners.delete(wcId));
+    this.owners.set(wcId, plugin.id);
+    const guard = (event, url) => {
+      try {
+        const file = fileURLToPath(url);
+        pluginPath(plugin.base, path.relative(plugin.base, file));
+      } catch {
+        event.preventDefault();
+      }
+    };
+    win.webContents.on('will-navigate', guard);
+    win.webContents.on('will-redirect', guard);
     win.webContents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:/i.test(url)) shell.openExternal(url);
+      if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(err => console.warn(err.message));
       return { action: 'deny' };
     });
 
@@ -104,24 +125,25 @@ class PluginWindows {
     });
 
     win.on('close', () => {
-      try {
-        const bounds = win.getBounds();
-        const all = this.settings.get('pluginWindows', {});
-        all[plugin.id] = bounds;
-        this.settings.set('pluginWindows', all);
-      } catch (_) { /* ignore */ }
+      if (!plugin.startHidden) {
+        try {
+          const bounds = win.getBounds();
+          const all = { ...(this.settings.get('pluginWindows', {}) || {}), [plugin.id]: bounds };
+          this.settings.set('pluginWindows', all);
+        } catch (_) { /* ignore */ }
+      }
       try { win.webContents.send('qidian:plugin-out'); } catch (_) { /* ignore */ }
     });
 
     win.on('closed', () => {
-      this.wins.delete(plugin.id);
+      this.owners.delete(wcId);
+      if (this.wins.get(plugin.id) === win) this.wins.delete(plugin.id);
       if (this.onChanged) this.onChanged();
     });
 
-    const entry = path.join(plugin.base, plugin.main);
     win.loadFile(entry).catch((err) => {
       console.error('[plugin] 页面加载失败:', entry, err.message);
-      win.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(renderError(plugin, err.message))}`);
+      if (!win.isDestroyed()) return win.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(renderError(plugin, err.message))}`);
     });
 
     this.wins.set(plugin.id, win);
@@ -176,7 +198,14 @@ class PluginWindows {
       win.webContents.send('qidian:plugin-enter', payload);
     };
     if (win.webContents.isLoading() || win.webContents.isLoadingMainFrame()) {
-      win.webContents.once('did-finish-load', send);
+      if (!win.pendingEnter) {
+        win.webContents.once('did-finish-load', () => {
+          const pending = win.pendingEnter;
+          win.pendingEnter = null;
+          pending?.();
+        });
+      }
+      win.pendingEnter = send;
     } else {
       send();
     }
@@ -197,7 +226,7 @@ class PluginWindows {
 
   close(id) {
     const win = this.wins.get(id);
-    if (win && !win.isDestroyed()) win.close();
+    if (win && !win.isDestroyed()) win.destroy();
   }
 
   closeAll() {
@@ -214,12 +243,12 @@ class PluginWindows {
 }
 
 function renderError(plugin, message) {
-  const safe = String(message || '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+  const escape = value => String(value || '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
   return `<!doctype html><html><head><meta charset="utf-8"><style>
   body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#1e1f24;color:#e6e6ea;font-family:"Microsoft YaHei UI",sans-serif}
   .box{max-width:560px;padding:32px;border:1px solid #3a3b45;border-radius:16px;background:#26272e}
   h1{font-size:18px;margin:0 0 12px}code{display:block;margin-top:12px;padding:12px;border-radius:8px;background:#16171b;color:#ff9f9f;word-break:break-all}
-  </style></head><body><div class="box"><h1>插件页面加载失败：${plugin.name}</h1><p>入口：${plugin.main}</p><code>${safe}</code></div></body></html>`;
+  </style></head><body><div class="box"><h1>插件页面加载失败：${escape(plugin.name)}</h1><p>入口：${escape(plugin.main)}</p><code>${escape(message)}</code></div></body></html>`;
 }
 
 module.exports = { PluginWindows };

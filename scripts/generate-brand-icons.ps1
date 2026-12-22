@@ -582,6 +582,7 @@ Add-Type -TypeDefinition $cs -ReferencedAssemblies @('PresentationCore', 'Presen
 [BrandIconBuilder]::SavePng((Join-Path $root 'optional-plugins\textkit\logo.png'), 'textkit', 256, $false)
 
 if ($PreviewOut) {
+  $PreviewOut = [System.IO.Path]::GetFullPath($PreviewOut)
   [BrandIconBuilder]::SavePreviewSheet($PreviewOut)
 }
 

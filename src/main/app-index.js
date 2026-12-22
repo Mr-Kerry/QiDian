@@ -143,7 +143,7 @@ function runApplist() {
   return new Promise((resolve) => {
     const exe = applistPath();
     if (!fs.existsSync(exe)) {
-      resolve([]);
+      resolve({ ok: false });
       return;
     }
     try {
@@ -157,22 +157,24 @@ function runApplist() {
     }, (err, stdout) => {
       if (err) {
         console.error('[apps] applist 失败:', err.message);
-        resolve([]);
+        resolve({ ok: false });
         return;
       }
       try {
         const parsed = JSON.parse(String(stdout || '').trim() || '{}');
-        resolve(Array.isArray(parsed.items) ? parsed.items : []);
+        resolve(Array.isArray(parsed.items) ? { ok: true, items: parsed.items } : { ok: false });
       } catch (parseErr) {
         console.error('[apps] applist 解析失败:', parseErr.message);
-        resolve([]);
+        resolve({ ok: false });
       }
     });
   });
 }
 
 async function collectUwpApps(takenNames) {
-  const raw = await runApplist();
+  const result = await runApplist();
+  if (!result.ok) return null;
+  const raw = result.items;
   const items = [];
   for (const entry of raw) {
     const name = String(entry.name || '').trim();
@@ -267,6 +269,30 @@ function decorateApp(item) {
   };
 }
 
+function atomicWrite(file, data) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch (_) { /* ignore */ }
+    throw err;
+  }
+}
+
+function validPng(buf) {
+  return buf.length >= 8 && buf.readUInt32BE(0) === 0x89504e47;
+}
+
+function insideDir(base, file) {
+  const rel = path.relative(base, file);
+  return !!rel && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
+function inCache(file) {
+  return insideDir(iconCacheDir(), file);
+}
+
 class AppIndex {
   constructor() {
     this.items = [];
@@ -279,7 +305,9 @@ class AppIndex {
     this.quickAt = 0;
     this.uwpAt = 0;
     this.quickRefreshing = null;
-    this.uwpRefreshing = null;
+    this.refreshGen = 0;
+    this.iconWorkers = 0;
+    this.iconQueue = [];
     this.watchers = [];
     this.watchTimer = null;
   }
@@ -293,6 +321,23 @@ class AppIndex {
         const b64 = url.pathname.replace(/^\/+/, '');
         if (!b64) return new Response('', { status: 404 });
         const file = Buffer.from(b64, 'base64url').toString('utf8');
+        if (!path.isAbsolute(file) || file.split(/[\\/]/).includes('..')) {
+          return new Response('', { status: 403 });
+        }
+        const fromCache = inCache(file);
+        const matched = fromCache ? null : this.items.find(item => item.iconPath && !path.relative(item.iconPath, file));
+        if (!fromCache && !matched) {
+          return new Response('', { status: 403 });
+        }
+        if (!fs.existsSync(file)) return new Response('', { status: 404 });
+        if (fs.lstatSync(file).isSymbolicLink()) return new Response('', { status: 403 });
+        const realFile = fs.realpathSync(file);
+        if (fromCache) {
+          const realCache = fs.realpathSync(iconCacheDir());
+          if (!insideDir(realCache, realFile)) return new Response('', { status: 403 });
+        } else if (path.relative(fs.realpathSync(matched.iconPath), realFile)) {
+          return new Response('', { status: 403 });
+        }
         const iconIndex = Number(url.searchParams.get('i') || 0) || 0;
         const ext = path.extname(file).toLowerCase();
         if (IMAGE_MIME[ext] && fs.existsSync(file)) {
@@ -347,6 +392,7 @@ class AppIndex {
     try {
       if (fs.existsSync(cacheFile)) {
         const buf = fs.readFileSync(cacheFile);
+        if (!validPng(buf)) throw new Error('图标缓存损坏');
         this.iconMemo.set(key, buf);
         return buf;
       }
@@ -381,34 +427,46 @@ class AppIndex {
       if (image && !image.isEmpty()) {
         const png = image.toPNG();
         fs.mkdirSync(iconCacheDir(), { recursive: true });
-        fs.writeFileSync(cacheFile, png);
+        atomicWrite(cacheFile, png);
         this.iconMemo.set(key, png);
         return png;
       }
     } catch (_) { /* ignore */ }
-    this.iconMemo.set(key, null);
     return null;
   }
 
-  extractIconNative(file, key, index) {
+  async extractIconNative(file, key, index) {
+    if (this.iconWorkers >= 4) await new Promise(resolve => this.iconQueue.push(resolve));
+    else this.iconWorkers++;
+    try { return await this.runIconWorker(file, key, index); }
+    finally {
+      const next = this.iconQueue.shift();
+      if (next) next();
+      else this.iconWorkers--;
+    }
+  }
+
+  runIconWorker(file, key, index) {
     return new Promise((resolve) => {
       const exe = applistPath();
       if (!fs.existsSync(exe)) { resolve(null); return; }
       const cacheFile = path.join(iconCacheDir(), `${key}.png`);
       try { fs.mkdirSync(iconCacheDir(), { recursive: true }); } catch (_) { /* ignore */ }
+      const tmp = cacheFile + '.' + process.pid + '.tmp';
       execFile(exe, [
         '--icon-file', file,
         '--icon-index', String(index),
-        '--icon-out', cacheFile,
+        '--icon-out', tmp,
         '--size', '96',
       ], { windowsHide: true, timeout: 8000 }, (err) => {
-        if (err) { resolve(null); return; }
         try {
-          const buf = fs.readFileSync(cacheFile);
-          resolve(buf && buf.length ? buf : null);
-        } catch (_) {
-          resolve(null);
-        }
+          if (err) return resolve(null);
+          const buf = fs.readFileSync(tmp);
+          if (!validPng(buf)) return resolve(null);
+          fs.renameSync(tmp, cacheFile);
+          resolve(buf);
+        } catch { resolve(null); }
+        finally { try { fs.rmSync(tmp, { force: true }); } catch {} }
       });
     });
   }
@@ -423,7 +481,7 @@ class AppIndex {
           this.uwpItems = Array.isArray(data.uwp) ? data.uwp : [];
           this.quickAt = this.loadedAt;
           // 旧缓存没有 uwp 字段时强制补一次 UWP 枚举
-          this.uwpAt = Array.isArray(data.uwp) ? this.loadedAt : 0;
+          this.uwpAt = Number(data.uwpAt) || 0;
         }
       }
     } catch (err) {
@@ -434,45 +492,10 @@ class AppIndex {
 
   /** 只重扫开始菜单 + 桌面，保留已缓存的 UWP 项 */
   refreshQuick() {
-    if (this.quickRefreshing) return this.quickRefreshing;
-    this.quickRefreshing = (async () => {
-      try {
-        const quick = collectStartMenuApps().concat(collectDesktopApps());
-        const seen = new Set();
-        const items = [];
-        for (const entry of quick.concat(this.uwpItems)) {
-          const name = String(entry.name || '').trim();
-          const launch = String(entry.launch || '');
-          if (!name || !launch) continue;
-          const keyTarget = String(entry.kind === 'uwp' ? launch : (entry.target || launch)).toLowerCase();
-          const dedupe = `${name.toLowerCase()}|${keyTarget}`;
-          if (seen.has(dedupe)) continue;
-          seen.add(dedupe);
-          items.push(decorateApp({
-            id: hashId(dedupe),
-            name,
-            kind: entry.kind === 'uwp' ? 'uwp' : 'lnk',
-            launch,
-            target: entry.target || '',
-            args: entry.args || '',
-            description: entry.description || (entry.kind === 'uwp' ? 'Windows 应用' : ''),
-            iconPath: entry.iconPath || '',
-            shortcutIcon: entry.shortcutIcon || '',
-            shortcutIconIndex: Number(entry.shortcutIconIndex || 0),
-          }));
-        }
-        items.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
-        this.items = items;
-        this.loadedAt = Date.now();
-        this.quickAt = this.loadedAt;
-        try {
-          fs.writeFileSync(appIndexFile(), JSON.stringify({ version: INDEX_VERSION, at: this.loadedAt, items, uwp: this.uwpItems }), 'utf8');
-        } catch (_) { /* ignore */ }
-      } catch (err) {
-        console.error('[apps] 快速刷新失败:', err.message);
-      }
-      return this.items;
-    })().finally(() => { this.quickRefreshing = null; });
+    if (this.refreshing) return this.refreshing;
+    if (!this.quickRefreshing) {
+      this.quickRefreshing = this.scanApps(false).finally(() => { this.quickRefreshing = null; });
+    }
     return this.quickRefreshing;
   }
 
@@ -517,63 +540,67 @@ class AppIndex {
 
   refresh() {
     if (this.refreshing) return this.refreshing;
-    this.refreshing = (async () => {
-      const build = (entries) => {
-        const seen = new Set();
-        const items = [];
-        for (const entry of entries) {
-          const name = String(entry.name || '').trim();
-          const launch = String(entry.launch || '');
-          if (!name || !launch) continue;
-          const keyTarget = String(entry.kind === 'uwp' ? launch : (entry.target || launch)).toLowerCase();
-          const dedupe = `${name.toLowerCase()}|${keyTarget}`;
-          if (seen.has(dedupe)) continue;
-          seen.add(dedupe);
-          items.push(decorateApp({
-            id: hashId(dedupe),
-            name,
-            kind: entry.kind === 'uwp' ? 'uwp' : 'lnk',
-            launch,
-            target: entry.target || '',
-            args: entry.args || '',
-            description: entry.description || (entry.kind === 'uwp' ? 'Windows 应用' : ''),
-            iconPath: entry.iconPath || '',
-            shortcutIcon: entry.shortcutIcon || '',
-            shortcutIconIndex: Number(entry.shortcutIconIndex || 0),
-          }));
-        }
-        items.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
-        return items;
-      };
-      const save = (items) => {
-        this.items = items;
-        this.loadedAt = Date.now();
-        try {
-          fs.writeFileSync(appIndexFile(), JSON.stringify({ version: INDEX_VERSION, at: this.loadedAt, items, uwp: this.uwpItems }), 'utf8');
-        } catch (_) { /* ignore */ }
-      };
-
-      try {
-        // 第一阶段：开始菜单 + 桌面，同步完成，保证冷启动也能立刻搜到
-        const quick = collectStartMenuApps().concat(collectDesktopApps());
-        const quickItems = build(quick);
-        save(quickItems);
-        this.quickAt = Date.now();
-
-        // 第二阶段：UWP 应用（需要调用 applist.exe，可能较慢）
-        const taken = new Set(quick.map((item) => item.name.toLowerCase()));
-        const uwpItems = await collectUwpApps(taken);
-        this.uwpItems = uwpItems;
-        this.uwpAt = Date.now();
-        if (uwpItems.length) save(build(quick.concat(uwpItems)));
-      } catch (err) {
-        console.error('[apps] 索引刷新失败:', err.message);
-      }
-      return this.items;
-    })().finally(() => {
-      this.refreshing = null;
-    });
+    this.refreshing = (this.quickRefreshing || Promise.resolve())
+      .then(() => this.scanApps(true)).finally(() => { this.refreshing = null; });
     return this.refreshing;
+  }
+
+  async scanApps(full) {
+    const gen = ++this.refreshGen;
+    const build = (entries) => {
+      const seen = new Set();
+      const items = [];
+      for (const entry of entries) {
+        const name = String(entry.name || '').trim();
+        const launch = String(entry.launch || '');
+        if (!name || !launch) continue;
+        const keyTarget = String(entry.kind === 'uwp' ? launch : (entry.target || launch)).toLowerCase();
+        const dedupe = `${name.toLowerCase()}|${keyTarget}`;
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        items.push(decorateApp({
+          id: hashId(dedupe),
+          name,
+          kind: entry.kind === 'uwp' ? 'uwp' : 'lnk',
+          launch,
+          target: entry.target || '',
+          args: entry.args || '',
+          description: entry.description || (entry.kind === 'uwp' ? 'Windows 应用' : ''),
+          iconPath: entry.iconPath || '',
+          shortcutIcon: entry.shortcutIcon || '',
+          shortcutIconIndex: Number(entry.shortcutIconIndex || 0),
+        }));
+      }
+      items.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+      return items;
+    };
+    const save = (items) => {
+      this.items = items;
+      this.loadedAt = Date.now();
+      try {
+        atomicWrite(appIndexFile(), JSON.stringify({ version: INDEX_VERSION, at: this.loadedAt, items, uwp: this.uwpItems, uwpAt: this.uwpAt }));
+      } catch (_) { /* ignore */ }
+    };
+
+    try {
+      // 第一阶段：开始菜单 + 桌面，同步完成，保证冷启动也能立刻搜到
+      const quick = collectStartMenuApps().concat(collectDesktopApps());
+      const quickItems = build(quick.concat(this.uwpItems));
+      save(quickItems);
+      this.quickAt = Date.now();
+
+      if (!full) return this.items;
+      // 第二阶段：UWP 应用（需要调用 applist.exe，可能较慢）
+      const taken = new Set(quick.map((item) => item.name.toLowerCase()));
+      const uwpItems = await collectUwpApps(taken);
+      if (!uwpItems || gen !== this.refreshGen) return this.items;
+      this.uwpItems = uwpItems;
+      this.uwpAt = Date.now();
+      save(build(quick.concat(uwpItems)));
+    } catch (err) {
+      console.error('[apps] 索引刷新失败:', err.message);
+    }
+    return this.items;
   }
   search(query, limit = 8) {
     const q = String(query || '').trim().toLowerCase();
@@ -629,8 +656,10 @@ class AppIndex {
           stdio: 'ignore',
           windowsHide: false,
         });
-        child.unref();
-        return { ok: true };
+        return new Promise(resolve => {
+          child.once('error', err => resolve({ ok: false, error: err.message }));
+          child.once('spawn', () => { child.unref(); resolve({ ok: true }); });
+        });
       }
       const errMsg = await shell.openPath(item.launch);
       if (errMsg) return { ok: false, error: errMsg };

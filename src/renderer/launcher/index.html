@@ -36,11 +36,11 @@
     <header class="topbar">
       <div id="searchBar" class="searchbar">
         <svg class="search-icon icon"><use href="#i-search"></use></svg>
-        <input id="query" class="search-input" type="text" autocomplete="off" spellcheck="false" placeholder="搜索应用、插件功能或命令…" />
+        <input id="query" class="search-input" type="text" autocomplete="off" spellcheck="false" aria-label="搜索应用、插件功能或命令" placeholder="搜索应用、插件功能或命令…" />
         <span id="hotkeyBadge" class="hotkey">Alt + Space</span>
       </div>
       <div id="viewHead" class="view-head hidden">
-        <button id="backBtn" class="icon-btn" title="返回 (Esc)">
+        <button id="backBtn" class="icon-btn" title="返回 (Esc)" aria-label="返回">
           <svg class="icon"><use href="#i-arrow-left"></use></svg>
         </button>
         <div class="view-title" id="viewTitle">插件管理</div>
@@ -50,7 +50,7 @@
 
     <main id="content" class="content"></main>
 
-    <div id="toast" class="toast"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <div id="dropMask" class="drop-mask hidden">
       <div class="drop-inner">
         <svg class="icon"><use href="#i-download"></use></svg>
@@ -58,7 +58,7 @@
         <span>支持 .upx / .zip / .asar / 插件文件夹</span>
       </div>
     </div>
-    <div id="fileMenu" class="file-menu hidden">
+    <div id="fileMenu" class="file-menu hidden" role="dialog" aria-modal="true" aria-labelledby="fileMenuTitle">
       <div class="file-menu-card">
         <div class="file-menu-title" id="fileMenuTitle">文件操作</div>
         <div class="file-menu-path" id="fileMenuPath"></div>

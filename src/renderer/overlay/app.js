@@ -14,9 +14,21 @@ let selection = null;
 let dragging = false;
 let dragStart = null;
 
+let activePointerId = null;
+
 function toFileURL(filePath) {
-  const normalized = String(filePath || '').replace(/\\/g, '/');
-  return encodeURI(`file:///${normalized.replace(/^\/+/, '')}`);
+  const raw = String(filePath || '');
+  if (/^file:\/\//i.test(raw)) return raw;
+  if (raw.startsWith('\\\\') || raw.startsWith('//')) {
+    const parts = raw.replace(/^[/\\]+/, '').split(/[/\\]+/).map((s) => encodeURIComponent(s));
+    return `file://${parts.join('/')}`;
+  }
+  const parts = raw
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .split('/')
+    .map((s, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(s) ? s : encodeURIComponent(s)));
+  return `file:///${parts.join('/')}`;
 }
 
 function clamp(value, min, max) {
@@ -40,7 +52,7 @@ api.onInit((data) => {
     api.ready();
     hint.textContent = '无法加载截图，按 Esc 退出';
   };
-  img.src = toFileURL(data.file);
+  img.src = data.fileURL || toFileURL(data.file);
 });
 
 function draw() {
@@ -139,7 +151,8 @@ window.addEventListener('pointerdown', (event) => {
   hint.classList.add('hidden');
   sizeLabel.classList.add('hidden');
   toolbar.classList.add('hidden');
-  window.setPointerCapture?.(event.pointerId);
+  activePointerId = event.pointerId;
+  try { document.documentElement.setPointerCapture?.(event.pointerId); } catch (_) { /* ignore */ }
   draw();
 });
 
@@ -150,10 +163,19 @@ window.addEventListener('pointermove', (event) => {
   draw();
 });
 
-window.addEventListener('pointerup', (event) => {
+function releaseDrag(cancel = false) {
   if (!dragging) return;
   dragging = false;
-  if (!selection) return;
+  if (activePointerId !== null) {
+    try { document.documentElement.releasePointerCapture?.(activePointerId); } catch (_) { /* ignore */ }
+    activePointerId = null;
+  }
+  if (cancel || !selection) {
+    selection = null;
+    dragStart = null;
+    draw();
+    return;
+  }
   const min = 4 * scale;
   if (selection.w < min || selection.h < min) {
     selection = null;
@@ -161,7 +183,11 @@ window.addEventListener('pointerup', (event) => {
     return;
   }
   draw();
-});
+}
+
+window.addEventListener('pointerup', () => releaseDrag(false));
+window.addEventListener('pointercancel', () => releaseDrag(true));
+window.addEventListener('blur', () => releaseDrag(true));
 
 window.addEventListener('dblclick', (event) => {
   if (event.target.closest('#toolbar')) return;

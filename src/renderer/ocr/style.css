@@ -557,11 +557,14 @@ button { font-family: inherit; }
 /* ---------------- 底栏操作条 ---------------- */
 
 .pane-bar {
-  flex: 0 0 48px;
+  flex: 0 0 auto;
+  min-height: 48px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 0 14px;
+  gap: 6px 10px;
+  padding: 6px 14px;
   border-top: 1px solid var(--divider);
   background: #fafbfd;
 }
@@ -587,7 +590,9 @@ button { font-family: inherit; }
 
 .bar-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 7px;
 }
 

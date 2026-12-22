@@ -386,6 +386,7 @@ Add-Type -TypeDefinition $cs -ReferencedAssemblies PresentationCore, Presentatio
 Write-Host "GENERATED_ICONS count=19 size=${OutputSize}x${OutputSize} dir=$OutDir"
 
 if ($PreviewOut) {
+  $PreviewOut = [System.IO.Path]::GetFullPath($PreviewOut)
   # Render an exact GDI+ simulation of overlay.cpp's DrawToolbarBody + DrawBitmapIcon
   # so we can visually verify Normal / Hover / Active (blue ColorMatrix) / Disabled (grey ColorMatrix) / White!
   Add-Type -AssemblyName System.Drawing

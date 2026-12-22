@@ -1,7 +1,24 @@
 'use strict';
 
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { app } = require('electron');
+
+const writableTempCache = new Map();
+
+function canWriteDir(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, `.probe-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    fs.writeFileSync(probe, '', { flag: 'wx' });
+    fs.unlinkSync(probe);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 /** 应用根目录（开发时为项目目录，打包后为 app.asar） */
 function appRoot() {
@@ -18,6 +35,7 @@ function userDataDir() {
  * - 打包后使用 %APPDATA%/QiDian/plugins，保证可写、可安装。
  */
 function pluginsDir() {
+  if (process.argv.includes('--self-test')) return path.join(userDataDir(), 'plugins');
   if (!app.isPackaged) return path.join(appRoot(), 'plugins');
   return path.join(userDataDir(), 'plugins');
 }
@@ -64,8 +82,41 @@ function storageDir() {
   return path.join(userDataDir(), 'plugin-storage');
 }
 
+function isWritableDir(dir) {
+  try {
+    return fs.statSync(dir).isDirectory() && canWriteDir(dir);
+  } catch (_) {
+    return false;
+  }
+}
+
+function writableTempDir(subdir = '') {
+  const key = String(subdir || '');
+  const cached = writableTempCache.get(key);
+  if (cached && isWritableDir(cached)) return cached;
+  writableTempCache.delete(key);
+  const candidates = [];
+  try {
+    const sysTemp = app && typeof app.getPath === 'function' ? app.getPath('temp') : os.tmpdir();
+    candidates.push(key ? path.join(sysTemp, key) : sysTemp);
+  } catch (_) {
+    candidates.push(key ? path.join(os.tmpdir(), key) : os.tmpdir());
+  }
+  try {
+    const ud = userDataDir();
+    if (ud) candidates.push(key ? path.join(ud, 'tmp', key) : path.join(ud, 'tmp'));
+  } catch (_) { /* ignore */ }
+  for (const dir of candidates) {
+    if (canWriteDir(dir)) {
+      writableTempCache.set(key, dir);
+      return dir;
+    }
+  }
+  throw new Error(`无法创建可写临时目录 (${key || 'temp'})`);
+}
+
 function screenshotTempDir() {
-  return path.join(app.getPath('temp'), 'qidian-shots');
+  return writableTempDir('qidian-shots');
 }
 
 module.exports = {
@@ -80,6 +131,7 @@ module.exports = {
   appIndexFile,
   iconCacheDir,
   storageDir,
+  writableTempDir,
   screenshotTempDir,
 };
 

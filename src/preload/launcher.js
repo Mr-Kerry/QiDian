@@ -22,6 +22,7 @@ const api = {
   openPluginFolder: (id) => ipcRenderer.invoke('market:open-plugin-folder', id),
   openPlugin: (id, code) => ipcRenderer.invoke('market:open-plugin', id, code),
 
+  chooseAutoSaveDir: () => ipcRenderer.invoke('settings:choose-dir'),
   settingsGet: () => ipcRenderer.invoke('settings:get'),
   settingsSet: (patch) => ipcRenderer.invoke('settings:set', patch),
   openSettingsFile: () => ipcRenderer.invoke('settings:open-file'),

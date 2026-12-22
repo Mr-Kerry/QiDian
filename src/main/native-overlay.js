@@ -81,19 +81,16 @@ class NativeOverlay {
         if (text) console.error('[overlay]', text.slice(0, 300));
       });
       proc.on('error', (err) => finish(err));
-      proc.on('exit', (code) => {
-        // Windows 上 stdout 的 data 事件可能晚于 exit，先给管道一点时间。
-        setTimeout(() => {
-          if (settled) return;
-          const text = buffer.trim();
-          if (text) {
-            const line = text.split(/\r?\n/).find((item) => item.trim().startsWith('{'));
-            if (line) {
-              try { finish(null, JSON.parse(line)); return; } catch (_) { /* fall through */ }
-            }
+      proc.on('close', (code) => {
+        if (settled) return;
+        const text = buffer.trim();
+        if (text) {
+          const line = text.split(/\r?\n/).find((item) => item.trim().startsWith('{'));
+          if (line) {
+            try { finish(null, JSON.parse(line)); return; } catch (_) { /* fall through */ }
           }
-          finish(new Error(`原生选区已退出 (${code})${stderrTail.trim() ? " " + stderrTail.trim() : ""}`));
-        }, 80);
+        }
+        finish(new Error(`原生选区已退出 (${code})${stderrTail.trim() ? " " + stderrTail.trim() : ""}`));
       });
     });
   }

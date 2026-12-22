@@ -5,9 +5,11 @@ const { clipboard } = require('electron');
 
 function launch(exe, args = []) {
   try {
-    const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
-    child.unref();
-    return { ok: true };
+    const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: exe === 'cmd.exe' });
+    return new Promise(resolve => {
+      child.once('error', err => resolve({ ok: false, error: err.message }));
+      child.once('spawn', () => { child.unref(); resolve({ ok: true }); });
+    });
   } catch (err) {
     return { ok: false, error: err.message };
   }
@@ -65,9 +67,18 @@ const ACTIONS = {
     desc: '读取 ipconfig 输出',
     icon: 'network',
     run: () => new Promise((resolve) => {
-      execFile('ipconfig', ['/all'], { windowsHide: true, encoding: 'utf8', timeout: 8000 }, (err, stdout) => {
+      execFile('ipconfig', ['/all'], { windowsHide: true, encoding: 'buffer', timeout: 8000 }, (err, stdout) => {
         if (err) resolve({ ok: false, error: err.message });
-        else resolve({ ok: true, output: String(stdout || '').trim() });
+        else {
+          let output;
+          try {
+            output = new TextDecoder('utf-8', { fatal: true }).decode(stdout);
+          } catch (_) {
+            try { output = new TextDecoder('gbk', { fatal: false }).decode(stdout); }
+            catch (__) { output = stdout.toString('utf8'); }
+          }
+          resolve({ ok: true, output: output.trim() });
+        }
       });
     }),
   },

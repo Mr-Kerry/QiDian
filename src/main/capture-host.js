@@ -34,14 +34,40 @@ function pinWindowPath() {
 }
 
 
-function loadBmpImage(file) {  try {
-    const raw = fs.readFileSync(file);
+function loadBmpImage(file) {
+  try {
+    const raw = Buffer.isBuffer(file) ? file : fs.readFileSync(file);
     if (raw.length < 54 || raw.toString('ascii', 0, 2) !== 'BM') return null;
     const offset = raw.readUInt32LE(10);
     const width = raw.readInt32LE(18);
     const height = Math.abs(raw.readInt32LE(22));
-    if (!width || !height || offset >= raw.length) return null;
-    return nativeImage.createFromBitmap(raw.subarray(offset), { width, height });
+    const depth = raw.readUInt16LE(28);
+    const compression = raw.readUInt32LE(30);
+    const stride = Math.ceil(width * depth / 32) * 4;
+    if (width <= 0 || !height || ![24, 32].includes(depth) || ![0, 3].includes(compression) || offset + stride * height > raw.length) return null;
+    const bottomUp = raw.readInt32LE(22) > 0;
+    let preserveAlpha = false;
+    if (depth === 32) {
+      for (let y = 0; y < height && !preserveAlpha; y++) {
+        const row = offset + y * stride;
+        for (let x = 0; x < width; x++) {
+          if (raw[row + x * 4 + 3] !== 0) { preserveAlpha = true; break; }
+        }
+      }
+    }
+    const pixels = Buffer.alloc(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      const row = offset + (bottomUp ? height - 1 - y : y) * stride;
+      for (let x = 0; x < width; x++) {
+        const src = row + x * (depth / 8);
+        const dest = (y * width + x) * 4;
+        pixels[dest] = raw[src];
+        pixels[dest + 1] = raw[src + 1];
+        pixels[dest + 2] = raw[src + 2];
+        pixels[dest + 3] = preserveAlpha ? raw[src + 3] : 255;
+      }
+    }
+    return nativeImage.createFromBitmap(pixels, { width, height });
   } catch (_) {
     return null;
   }
@@ -86,9 +112,11 @@ function uniqueFilePath(file) {
 }
 
 function parseDataURL(dataURL) {
-  const match = /^data:image\/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataURL || ''));
+  const match = /^data:image\/(png|jpeg|jpg|webp|bmp|x-ms-bmp|x-bmp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataURL || ''));
   if (!match) throw new Error('无效的图片数据');
-  const image = nativeImage.createFromBuffer(Buffer.from(match[1], 'base64'));
+  const mime = match[1].toLowerCase();
+  const buffer = Buffer.from(match[2], 'base64');
+  const image = (/bmp/.test(mime) && loadBmpImage(buffer)) || nativeImage.createFromBuffer(buffer);
   if (image.isEmpty()) throw new Error('图片解析失败');
   return image;
 }
@@ -98,6 +126,11 @@ function writeTempPng(prefix, buffer) {
   const file = path.join(screenshotTempDir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
   fs.writeFileSync(file, buffer);
   return file;
+}
+
+function safeCell(value) {
+  const text = String(value ?? '');
+  return /^[=+\-@\t\r]/.test(text) ? "'" + text : text;
 }
 
 function cleanOcrLine(line) {
@@ -119,28 +152,16 @@ function cleanOcrLine(line) {
 function filterOcrNoise(lines, imageSize = {}) {
   const kept = [];
   let removed = 0;
-  const imageWidth = Number(imageSize.width) || 0;
-  const imageHeight = Number(imageSize.height) || 0;
   for (const line of Array.isArray(lines) ? lines : []) {
     const text = cleanOcrLine(line && line.text);
     if (!text) continue;
-    const meaningful = (text.match(/[\p{L}\p{N}]/gu) || []).length;
-    if (!meaningful) {
-      removed += 1;
-      continue;
-    }
     // OCR 经常把图标/箭头/复选框识别成单个符号，这类结果直接丢弃
     if (/^[\uFFFD\u25A1\u25A0-\u25FF\u2600-\u27BF]+$/u.test(text)) {
       removed += 1;
       continue;
     }
-    // 只丢真正的小噪点（6px 以下的碎片）；单字符单元格（表格里的 A / 1 / 是 / 否）必须保留
     const w = Number(line.w) || 0;
     const h = Number(line.h) || 0;
-    if (w > 0 && h > 0 && w <= 6 && h <= 6) {
-      removed += 1;
-      continue;
-    }
     kept.push({
       ...line,
       text,
@@ -332,14 +353,15 @@ function mergeOcr(base, englishCandidates) {
 }
 
 class CaptureHost {
-  constructor({ onCaptureFinished, nativeOverlay = true, nativePin = true, settings = null, onPinsChanged = null, fallbackCapture = null } = {}) {
+  constructor({ onCaptureFinished, nativeOverlay = true, nativePin = true, settings = null, onPinsChanged = null, fallbackCapture = null, isScreenshotSender = null } = {}) {
     this.onCaptureFinished = onCaptureFinished;
     this.settings = settings;
     this.onPinsChanged = onPinsChanged;
+    this.isScreenshotSender = typeof isScreenshotSender === 'function' ? isScreenshotSender : null;
     this.pins = new Map();
     this.seq = 0;
     this.pinIpcRegistered = false;
-    this.pinOcrWin = null;
+    this.capturing = false;
     this.ocrWebWin = null;
     this.ocrSessionId = 0;
     this.longshotWin = null;
@@ -366,57 +388,61 @@ class CaptureHost {
   }
 
   register() {
-    const safe = (fn) => async (event, ...args) => {
+    const safe = (fn, guard = null) => async (event, ...args) => {
       try {
+        if (guard && !guard(event)) return { ok: false, error: '无权调用该接口' };
         return await fn(event, ...args);
       } catch (err) {
         console.error('[screenshot]', err.message);
         return { ok: false, error: err.message };
       }
     };
+    const isScreenshot = (event) => !!(this.isScreenshotSender && this.isScreenshotSender(event));
+    const isOcr = (event) => !!(this.ocrWebWin && !this.ocrWebWin.isDestroyed() && event.sender === this.ocrWebWin.webContents);
+    const isLongshot = (event) => !!(this.longshotWin && !this.longshotWin.isDestroyed() && event.sender === this.longshotWin.webContents);
 
-    ipcMain.handle('screenshot:begin', safe((event) => this.begin(event)));
-    ipcMain.handle('screenshot:copy', safe((event, dataURL) => this.copy(dataURL)));
-    ipcMain.handle('screenshot:save', safe((event, dataURL) => this.save(event, dataURL)));
-    ipcMain.handle('screenshot:pin', safe((event, dataURL, bounds) => this.pin(dataURL, bounds)));
-    ipcMain.handle('screenshot:ocr', safe((event, dataURL) => this.ocrDataURL(dataURL)));
-    ipcMain.handle('screenshot:ocr-window', safe((event, dataURL) => this.ocrToNativeWindow(dataURL)));
-    ipcMain.handle('screenshot:choose-image', safe((event) => this.chooseImage(event)));
-    ipcMain.handle('screenshot:ocr-file', safe((event, file) => this.ocrFile(file)));
+    ipcMain.handle('screenshot:begin', safe((event) => this.begin(event), isScreenshot));
+    ipcMain.handle('screenshot:copy', safe((event, dataURL) => this.copy(dataURL), isScreenshot));
+    ipcMain.handle('screenshot:save', safe((event, dataURL) => this.save(event, dataURL), isScreenshot));
+    ipcMain.handle('screenshot:pin', safe((event, dataURL, bounds) => this.pin(dataURL, bounds), isScreenshot));
+    ipcMain.handle('screenshot:ocr', safe((event, dataURL) => this.ocrDataURL(dataURL), isScreenshot));
+    ipcMain.handle('screenshot:ocr-window', safe((event, dataURL) => this.ocrToNativeWindow(dataURL), isScreenshot));
+    ipcMain.handle('screenshot:choose-image', safe((event) => this.chooseImage(event), isScreenshot));
+    ipcMain.handle('screenshot:ocr-file', safe((event, file) => this.ocrFile(file), isScreenshot));
     ipcMain.handle('ocr:copy', safe((event, text) => {
       clipboard.writeText(String(text || ''));
       return { ok: true };
-    }));
+    }, isOcr));
     ipcMain.handle('ocr:close', safe((event) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) win.close();
       return { ok: true };
-    }));
+    }, isOcr));
     ipcMain.handle('ocr:minimize', safe((event) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) win.minimize();
       return { ok: true };
-    }));
+    }, isOcr));
     ipcMain.handle('ocr:toggle-topmost', safe((event) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       if (!win || win.isDestroyed()) return { ok: false };
       const next = !win.isAlwaysOnTop();
       win.setAlwaysOnTop(next, 'floating');
       return { ok: true, topmost: next };
-    }));
+    }, isOcr));
     ipcMain.handle('ocr:read-clipboard-image', safe(() => {
       const image = clipboard.readImage();
       if (!image || image.isEmpty()) return { ok: false, empty: true, error: '剪贴板中没有图片' };
       return { ok: true, dataURL: image.toDataURL() };
-    }));
+    }, isOcr));
     ipcMain.handle('longshot:copy', safe(() => {
       if (!this.longshotState || !this.longshotState.dataURL) return { ok: false, error: '没有可复制的长截图' };
       return this.copy(this.longshotState.dataURL);
-    }));
+    }, isLongshot));
     ipcMain.handle('longshot:save', safe(async (event) => {
       if (!this.longshotState || !this.longshotState.dataURL) return { ok: false, error: '没有可保存的长截图' };
       return this.save(event, this.longshotState.dataURL);
-    }));
+    }, isLongshot));
     ipcMain.handle('longshot:pin', safe(() => {
       if (!this.longshotState || !this.longshotState.dataURL) return { ok: false, error: '没有可贴图的长截图' };
       const st = this.longshotState;
@@ -434,28 +460,28 @@ class CaptureHost {
         height: h,
       };
       return this.pin(st.dataURL, bounds);
-    }));
+    }, isLongshot));
     ipcMain.handle('longshot:ocr', safe(async () => {
       if (!this.longshotState || !this.longshotState.dataURL) return { ok: false, error: '没有可识别的长截图' };
       return this.ocrToNativeWindow(this.longshotState.dataURL);
-    }));
+    }, isLongshot));
     ipcMain.handle('longshot:minimize', safe((event) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) win.minimize();
       return { ok: true };
-    }));
+    }, isLongshot));
     ipcMain.handle('longshot:close', safe((event) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       if (win && !win.isDestroyed()) win.close();
       return { ok: true };
-    }));
+    }, isLongshot));
     ipcMain.handle('ocr:translate', safe(async (event, text) => {
       const value = String(text || '').trim();
       if (!value) return { ok: false };
       const url = `https://translate.google.com/?sl=auto&tl=zh-CN&text=${encodeURIComponent(value.slice(0, 4000))}`;
       await shell.openExternal(url);
       return { ok: true };
-    }));
+    }, isOcr));
     ipcMain.handle('ocr:export-csv', safe(async (event, rows) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       const result = await dialog.showSaveDialog(win, {
@@ -465,62 +491,89 @@ class CaptureHost {
       });
       if (result.canceled || !result.filePath) return { ok: false };
       const data = (Array.isArray(rows) ? rows : []).map((row) => (Array.isArray(row) ? row : [])
-        .map((cell) => `"${String(cell == null ? '' : cell).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+        .map((cell) => `"${safeCell(cell).replace(/"/g, '""')}"`).join(',')).join('\r\n');
       fs.writeFileSync(result.filePath, `\uFEFF${data}`, 'utf8');
       return { ok: true, path: result.filePath };
-    }));
+    }, isOcr));
 
     ipcMain.handle('ocr:rerun', safe((event, dataURL) => {
       this.ocrSessionId += 1;
       return this.ocrDataURL(dataURL);
-    }));
-    ipcMain.handle('ocr:capture', safe((event) => {
-      this.ocrSessionId += 1;
-      return this.ocrCapture(event);
-    }));
-    ipcMain.handle('ocr:export-excel', safe(async (event, rows) => {      const win = BrowserWindow.fromWebContents(event.sender);
+    }, isOcr));
+    ipcMain.handle('ocr:capture', safe(event => this.ocrCapture(event), isOcr));
+    ipcMain.handle('ocr:export-excel', safe(async (event, rows) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
       const result = await dialog.showSaveDialog(win, {
         title: '导出 Excel',
         defaultPath: 'qidian-ocr.xls',
         filters: [{ name: 'Excel', extensions: ['xls'] }],
       });
       if (result.canceled || !result.filePath) return { ok: false };
-      const esc = (value) => String(value == null ? '' : value)
+      const esc = (value) => safeCell(value)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       const body = (Array.isArray(rows) ? rows : []).map((row) => `<tr>${(Array.isArray(row) ? row : [])
         .map((cell) => `<td>${esc(cell)}</td>`).join('')}</tr>`).join('');
       const html = `<!doctype html><meta charset="utf-8"><table border="1">${body}</table>`;
       fs.writeFileSync(result.filePath, `\uFEFF${html}`, 'utf8');
       return { ok: true, path: result.filePath };
-    }));
-    ipcMain.handle('ocr:choose-image', safe(async (event) => {
-      const win = BrowserWindow.fromWebContents(event.sender);
-      const result = await dialog.showOpenDialog(win, {
-        title: '选择图片',
-        properties: ['openFile'],
-        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp'] }],
-      });
-      if (result.canceled || !result.filePaths.length) return { ok: false };
-      const image = nativeImage.createFromPath(result.filePaths[0]);
-      return { ok: true, dataURL: image.isEmpty() ? '' : image.toDataURL() };
-    }));
+    }, isOcr));
+    ipcMain.handle('ocr:choose-image', safe((event) => this.chooseImage(event), isOcr));
     this.registerPinIpc(safe);
-    try {
-      globalShortcut.register('CommandOrControl+Alt+P', () => this.pinFromClipboard());
-    } catch (_) { /* ignore */ }
+    this.registerHotkeys();
   }
 
-  async begin(event) {
+  registerHotkeys() {
+    this.clickThroughHotkeyOk = false;
+    for (const [key, action] of [
+      ['CommandOrControl+Alt+P', () => this.pinFromClipboard()],
+      ['CommandOrControl+Alt+T', () => this.pinCommand('clickthrough')],
+    ]) {
+      try {
+        let ok = globalShortcut.isRegistered(key);
+        if (!ok) {
+          ok = globalShortcut.register(key, () => {
+            Promise.resolve().then(action).catch(err => console.error('[pin]', err.message));
+          });
+        }
+        if (key === 'CommandOrControl+Alt+T') this.clickThroughHotkeyOk = !!ok;
+        if (!ok) console.warn(`[pin] 快捷键注册失败: ${key}`);
+      } catch (err) { console.warn('[pin]', err.message); }
+    }
+  }
+
+  async withCapture(action) {
+    if (this.capturing) return { ok: false, error: '正在截图' };
+    this.capturing = true;
+    try {
+      return await action();
+    } catch (err) {
+      try { new Notification({ title: '截图失败', body: err.message }).show(); } catch {}
+      return { ok: false, error: err.message };
+    } finally {
+      this.capturing = false;
+      try { this.onCaptureFinished?.(); } catch {}
+    }
+  }
+
+  begin(event) { return this.withCapture(() => this.selectCapture(event)); }
+
+  async handleAction(event, action, image, bounds, physical) {
+    let result;
+    switch (action) {
+      case 'copy': clipboard.writeImage(image); break;
+      case 'save': result = await this.save(event, image.toDataURL()); break;
+      case 'ocr': result = await this.ocrToNativeWindow(image.toDataURL()); break;
+      case 'pin': result = await this.pin(image.toDataURL(), bounds, physical); break;
+      case 'long': result = await this.longCapture(physical); break;
+      default: throw new Error('未知截图操作');
+    }
+    if (result?.error) throw new Error(result.error);
+    return { ok: true, handled: true, action, ...result };
+  }
+
+  async selectCapture(event) {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win) throw new Error('插件窗口不存在');
-    let finished = false;
-    const finishCapture = () => {
-      if (finished) return;
-      finished = true;
-      try {
-        if (this.onCaptureFinished) this.onCaptureFinished();
-      } catch (_) { /* ignore */ }
-    };
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     const wasVisible = win.isVisible();
     win.hide();
@@ -533,73 +586,51 @@ class CaptureHost {
     let selectionBounds = null;
     let selectionPhysical = null;
     let nativeError = null;
-    try {
-      if (this.nativeOverlay) {
-        const selected = await this.nativeOverlay.select();
-        if (selected && selected.canceled) {
-          finishCapture();
-          return { ok: false, canceled: true };
+    let selected;
+    try { selected = await this.nativeOverlay?.select(); }
+    catch (err) { nativeError = err; }
+    if (selected && selected.canceled) {
+      return { ok: false, canceled: true };
+    }
+    if (selected && selected.ok && selected.path) {
+      const loaded = loadBmpImage(selected.path);
+      try { fs.rmSync(selected.path, { force: true }); } catch (_) { /* ignore */ }
+      if (loaded && !loaded.isEmpty()) {
+        image = loaded;
+        preSelected = true;
+        if (selected.action !== 'save' && selected.action !== 'long') {
+          this.autoSaveCapture(image);
         }
-        if (selected && selected.ok && selected.path) {
-          const loaded = loadBmpImage(selected.path);
-          try { fs.rmSync(selected.path, { force: true }); } catch (_) { /* ignore */ }
-          if (loaded && !loaded.isEmpty()) {
-            image = loaded;
-            preSelected = true;
-            if (selected.action !== 'save' && selected.action !== 'long') {
-              this.autoSaveCapture(image);
-            }
-            // 原生覆盖层返回的是物理像素选区，钉图窗口按 1:1 贴回原位
-            selectionPhysical = {
-              x: Math.round(selected.left),
-              y: Math.round(selected.top),
-              width: Math.max(1, Math.round(selected.width)),
-              height: Math.max(1, Math.round(selected.height)),
-            };
-            try {
-              const start = screen.screenToDipPoint({ x: selected.left, y: selected.top });
-              const end = screen.screenToDipPoint({
-                x: selected.left + selected.width,
-                y: selected.top + selected.height,
-              });
-              selectionBounds = {
-                x: Math.round(start.x),
-                y: Math.round(start.y),
-                width: Math.max(1, Math.round(end.x - start.x)),
-                height: Math.max(1, Math.round(end.y - start.y)),
-              };
-            } catch (_) {
-              const scale = display.scaleFactor || 1;
-              selectionBounds = {
-                x: Math.round(display.bounds.x + (selected.left - display.bounds.x * scale) / scale),
-                y: Math.round(display.bounds.y + (selected.top - display.bounds.y * scale) / scale),
-                width: Math.max(1, Math.round(selected.width / scale)),
-                height: Math.max(1, Math.round(selected.height / scale)),
-              };
-            }
-            if (selected.action) {
-              const dataURL = image.toDataURL();
-              if (selected.action === 'copy') {
-                clipboard.writeImage(image);
-              } else if (selected.action === 'save') {
-                await this.save({ sender: win.webContents }, dataURL);
-              } else if (selected.action === 'ocr') {
-                await this.ocrToNativeWindow(dataURL);
-              } else if (selected.action === 'pin') {
-                this.pin(dataURL, selectionBounds, selectionPhysical);
-              } else if (selected.action === 'long') {
-                await this.longCapture(selectionPhysical);
-              }
-              win.hide();
-              finishCapture();
-              return { ok: true, handled: true };
-            }
-          }
+        // 原生覆盖层返回的是物理像素选区，钉图窗口按 1:1 贴回原位
+        selectionPhysical = {
+          x: Math.round(selected.left),
+          y: Math.round(selected.top),
+          width: Math.max(1, Math.round(selected.width)),
+          height: Math.max(1, Math.round(selected.height)),
+        };
+        try {
+          const start = screen.screenToDipPoint({ x: selected.left, y: selected.top });
+          const end = screen.screenToDipPoint({
+            x: selected.left + selected.width,
+            y: selected.top + selected.height,
+          });
+          selectionBounds = {
+            x: Math.round(start.x),
+            y: Math.round(start.y),
+            width: Math.max(1, Math.round(end.x - start.x)),
+            height: Math.max(1, Math.round(end.y - start.y)),
+          };
+        } catch (_) {
+          const scale = display.scaleFactor || 1;
+          selectionBounds = {
+            x: Math.round(display.bounds.x + (selected.left - display.bounds.x * scale) / scale),
+            y: Math.round(display.bounds.y + (selected.top - display.bounds.y * scale) / scale),
+            width: Math.max(1, Math.round(selected.width / scale)),
+            height: Math.max(1, Math.round(selected.height / scale)),
+          };
         }
+        if (selected.action) return this.handleAction(event, selected.action, image, selectionBounds, selectionPhysical);
       }
-    } catch (err) {
-      nativeError = err;
-      console.error('[capture-host] native overlay failed:', err.message);
     }
 
     if (!image) {
@@ -613,7 +644,6 @@ class CaptureHost {
             const fallbackImage = nativeImage.createFromDataURL(fallbackResult.dataURL);
             if (!fallbackImage.isEmpty()) {
               win.hide();
-              finishCapture();
               return { ok: true, handled: true, fallback: true, action: fallbackResult.action || 'copy' };
             }
           }
@@ -622,16 +652,9 @@ class CaptureHost {
         }
       }
       if (fallbackResult === null) {
-        finishCapture();
         return { ok: false, canceled: true };
       }
-      finishCapture();
-      const reason = nativeError ? nativeError.message : '原生选区没有返回截图';
-      try {
-        if (Notification.isSupported()) {
-          new Notification({ title: '截图失败', body: `选区不可用：${reason}` }).show();
-        }
-      } catch (_) { /* ignore */ }
+      const reason = nativeError?.message;
       throw new Error(nativeError ? `原生选区失败：${reason}` : '原生选区没有返回截图');
     }
     // 先在隐藏状态把窗口铺到目标屏幕，让插件按正确视口解码和绘制，
@@ -676,7 +699,12 @@ class CaptureHost {
 
   pinCommand(command) {
     let sent = 0;
-    for (const proc of this.pins.keys()) {
+    for (const { proc, win } of this.pins.values()) {
+      if (win && !win.isDestroyed()) {
+        if (['show', 'hide', 'close'].includes(command)) { win[command](); sent++; }
+        else if (command === 'unclickthrough') { win.setIgnoreMouseEvents(false); sent++; }
+        continue;
+      }
       try {
         if (proc.stdin && !proc.killed) {
           proc.stdin.write(command + '\n');
@@ -691,7 +719,21 @@ class CaptureHost {
 
   showAllPins() { return { ok: true, count: this.pinCommand('show') }; }
 
-  closeAllPins() { return { ok: true, count: this.pinCommand('close') }; }
+  disableAllPinClickThrough() { return { ok: true, count: this.pinCommand('unclickthrough') }; }
+
+  closeAllPins(force = false) {
+    const count = this.pinCommand('close');
+    const processes = [...this.pins.values()].map(entry => entry.proc).filter(proc => proc && !proc.killed);
+    if (!force || !processes.length) return { ok: true, count };
+    return new Promise(resolve => {
+      setTimeout(() => {
+        for (const proc of processes) {
+          try { if (this.pins.has(proc) && !proc.killed) proc.kill(); } catch {}
+        }
+        resolve({ ok: true, count });
+      }, 250);
+    });
+  }
 
   listPins() {
     const items = [];
@@ -700,23 +742,23 @@ class CaptureHost {
       index += 1;
       items.push({
         index,
+        id: entry.id,
         pid: entry.proc && entry.proc.pid,
         x: entry.x,
         y: entry.y,
         width: entry.width,
         height: entry.height,
-        alive: !!(entry.proc && !entry.proc.killed),
+        alive: entry.win ? !entry.win.isDestroyed() : !entry.proc.killed,
       });
     }
     return items;
   }
 
-  closePin(index) {
-    let current = 0;
+  closePin(id) {
     for (const entry of this.pins.values()) {
-      current += 1;
-      if (current !== Number(index)) continue;
+      if (entry.id !== Number(id)) continue;
       try {
+        if (entry.win && !entry.win.isDestroyed()) entry.win.close();
         if (entry.proc && entry.proc.stdin) entry.proc.stdin.write('close\n');
       } catch (_) { /* ignore */ }
       return { ok: true };
@@ -729,8 +771,16 @@ class CaptureHost {
   async longCapture(rect) {
     const exe = longshotPath();
     if (!rect || !fs.existsSync(exe)) throw new Error('长截图组件不存在');
-    const tempDir = screenshotTempDir();
-    fs.mkdirSync(tempDir, { recursive: true });
+    let tempDir = screenshotTempDir();
+    try {
+      fs.mkdirSync(tempDir, { recursive: true });
+      const probe = path.join(tempDir, require('crypto').randomUUID());
+      fs.writeFileSync(probe, '', { flag: 'wx' });
+      fs.unlinkSync(probe);
+    } catch {
+      tempDir = path.join(os.homedir(), 'AppData', 'LocalLow', 'QiDian', 'Temp');
+      fs.mkdirSync(tempDir, { recursive: true });
+    }
     const tempFile = path.join(tempDir, `long-${Date.now()}.png`);
     const args = [
       '--x', String(Math.round(rect.x)),
@@ -745,7 +795,7 @@ class CaptureHost {
       let output = '';
       let proc;
       try {
-        proc = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        proc = spawn(exe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
       } catch (err) {
         reject(err);
         return;
@@ -757,7 +807,7 @@ class CaptureHost {
       proc.stdout.setEncoding('utf8');
       proc.stdout.on('data', (chunk) => { output += chunk; });
       proc.on('error', (err) => { clearTimeout(timer); reject(err); });
-      proc.on('exit', () => {
+      proc.on('close', () => {
         clearTimeout(timer);
         const line = output.split(/\r?\n/).filter((item) => item.trim().startsWith('{')).pop();
         if (!line) { reject(new Error('长截图没有返回结果')); return; }
@@ -770,30 +820,28 @@ class CaptureHost {
     }
     if (!result || !result.ok) throw new Error((result && result.error) || '长截图失败');
 
-    const image = nativeImage.createFromPath(tempFile);
-    let saved = tempFile;
-    let autoSaved = false;
+    const outputFile = result.path || tempFile;
     let dataURL = '';
+    let saved = '';
+    let autoSaved = false;
+    let saveFailed = false;
     try {
-      if (!image.isEmpty()) {
-        dataURL = image.toDataURL();
+      const image = nativeImage.createFromPath(outputFile);
+      if (image.isEmpty()) throw new Error('长截图解码失败');
+      dataURL = image.toDataURL();
+      saved = this.autoSaveCapture(image) || '';
+      autoSaved = !!saved;
+      saveFailed = !autoSaved && this.settings?.get('autoSave', false);
+      try {
         clipboard.writeImage(image);
-        // 遵循 autoSave 设置：只有开启时才落盘到图片目录
-        if (this.settings && this.settings.get('autoSave', false)) {
-          const pictures = app.getPath('pictures');
-          const dir = String(this.settings.get('autoSaveDir', '') || '').trim() || path.join(pictures, 'QiDian');
-          fs.mkdirSync(dir, { recursive: true });
-          const template = '长截图_%Y%m%d_%H%M%S';
-          const name = expandCaptureTemplate(template);
-          saved = uniqueFilePath(path.join(dir, /\.png$/i.test(name) ? name : `${name}.png`));
-          fs.copyFileSync(tempFile, saved);
-          fs.rmSync(tempFile, { force: true });
-          autoSaved = true;
-        }
+        if (clipboard.readImage().isEmpty()) throw new Error('剪贴板为空');
+      } catch (err) { throw new Error('长截图复制失败：' + err.message); }
+    } finally {
+      for (const file of new Set([tempFile, outputFile])) {
+        try { fs.rmSync(file, { force: true }); } catch {}
       }
-    } catch (err) {
-      console.error('[longshot] 保存失败:', err.message);
     }
+    if (saveFailed) throw new Error('长截图已复制，但自动保存失败');
     if (dataURL) {
       this.showLongshotPreviewWindow({
         dataURL,
@@ -805,7 +853,7 @@ class CaptureHost {
     }
     try {
       new Notification({
-        title: '长截图完成',
+        title: result.partial ? '已保存部分拼接结果' : '长截图完成',
         body: autoSaved
           ? `${result.width}×${result.height}，已复制并保存到 ${saved}`
           : `${result.width}×${result.height}，已复制到剪贴板`,
@@ -916,7 +964,9 @@ class CaptureHost {
   /** 启动时清理遗留的截图临时文件（崩溃/强杀留下的 bmp、png） */
   cleanupTempFiles(maxAgeMs = 6 * 60 * 60 * 1000) {
     const cutoff = Date.now() - maxAgeMs;
+    const active = new Set([...this.pins.values()].map(entry => entry.file));
     const removeOld = (file) => {
+      if (active.has(file)) return;
       try {
         const stat = fs.statSync(file);
         if (stat.isFile() && stat.mtimeMs < cutoff) fs.rmSync(file, { force: true });
@@ -926,13 +976,13 @@ class CaptureHost {
       const dir = screenshotTempDir();
       if (fs.existsSync(dir)) {
         for (const name of fs.readdirSync(dir)) {
-          if (/^(rapid|shot|long)-.*\.(png|bmp)$/i.test(name)) removeOld(path.join(dir, name));
+          if (/^(rapid|shot|long|pin)-.*\.(png|bmp)$/i.test(name)) removeOld(path.join(dir, name));
         }
       }
     } catch (_) { /* ignore */ }
     const cleanNative = (temp) => {
       for (const name of fs.readdirSync(temp)) {
-        if (/^qidian-native-.*\.bmp$/i.test(name)) removeOld(path.join(temp, name));
+        if (/^qidian-(native|long)-.*\.(bmp|png)$/i.test(name)) removeOld(path.join(temp, name));
       }
     };
     try { cleanNative(os.tmpdir()); } catch (_) { /* ignore */ }
@@ -961,7 +1011,8 @@ class CaptureHost {
     }
   }
 
-  pin(dataURL, bounds, physicalBounds) {
+  async pin(dataURL, bounds, physicalBounds) {
+    const id = ++this.seq;
     const image = parseDataURL(dataURL);
     const b = bounds || {};
     const width = Math.max(80, Math.min(4000, Math.round(Number(b.width) || 320)));
@@ -984,11 +1035,14 @@ class CaptureHost {
           try { fs.rmSync(file, { force: true }); } catch (_) { /* retry on close */ }
           if (removed && this.onPinsChanged) this.onPinsChanged();
         };
-        proc.on('error', cleanup);
-        proc.stdin?.on('error', cleanup);
+        proc.stdin?.on('error', err => console.warn('[pin]', err.message));
+        await new Promise((resolve, reject) => {
+          proc.once('spawn', resolve);
+          proc.once('error', reject);
+        });
         proc.once('close', cleanup);
         this.pins.set(proc, {
-          proc,
+          id, proc,
           file,
           x: args.length > 1 ? Number(args[1]) : 0,
           y: args.length > 2 ? Number(args[2]) : 0,
@@ -1019,10 +1073,9 @@ class CaptureHost {
             }
           }
         });
-        return { ok: true, native: true };
+        return { ok: true, native: true, id };
       } catch (err) {
-        try { fs.rmSync(file, { force: true }); } catch (_) { /* ignore */ }
-        return { ok: false, error: err.message };
+        console.warn('[pin] 使用 Electron 贴图', err.message);
       }
     }
     const pin = new BrowserWindow({
@@ -1053,6 +1106,7 @@ class CaptureHost {
     pin.setAlwaysOnTop(true, 'floating');
     const actual = pin.getBounds();
     const entry = {
+      id, x: actual.x, y: actual.y, width, height,
       win: pin,
       file,
       dataURL,
@@ -1088,6 +1142,7 @@ class CaptureHost {
       }
     });
     this.pins.set(pin.id, entry);
+    this.onPinsChanged?.();
     pin.webContents.once('did-finish-load', () => {
       pin.webContents.send('pin:image', { dataURL });
       pin.show();
@@ -1096,13 +1151,14 @@ class CaptureHost {
     pin.on('closed', () => {
       if (entry.dragTimer) clearInterval(entry.dragTimer);
       this.pins.delete(pin.id);
+      this.onPinsChanged?.();
       try { fs.rmSync(file, { force: true }); } catch (_) { /* ignore */ }
     });
     pin.loadFile(path.join(__dirname, '..', 'renderer', 'pin', 'index.html')).catch((err) => {
       console.error('[pin] 加载失败:', err.message);
       pin.destroy();
     });
-    return { ok: true, id: pin.id, bounds: pin.getBounds() };
+    return { ok: true, id, windowId: pin.id, bounds: pin.getBounds() };
   }
 
   registerPinIpc(safe) {
@@ -1190,16 +1246,6 @@ class CaptureHost {
       const entry = find(event);
       if (!entry || entry.win.isDestroyed()) return { ok: false };
       this.openPinOcr(entry);
-      return { ok: true };
-    }));
-
-    ipcMain.handle('pin-ocr:copy', safe((event, text) => {
-      clipboard.writeText(String(text || ''));
-      return { ok: true };
-    }));
-    ipcMain.handle('pin-ocr:close', safe((event) => {
-      const win = BrowserWindow.fromWebContents(event.sender);
-      if (win && !win.isDestroyed()) win.close();
       return { ok: true };
     }));
 
@@ -1310,11 +1356,7 @@ class CaptureHost {
         if (!this.ocrWebWin.webContents.isLoadingMainFrame()) {
           this.ocrWebWin.webContents.send('ocr:data', payload);
         } else {
-          this.ocrWebWin.webContents.once('did-finish-load', () => {
-            if (this.ocrWebWin && !this.ocrWebWin.isDestroyed()) {
-              this.ocrWebWin.webContents.send('ocr:data', payload);
-            }
-          });
+          this.ocrWebWin.pendingOcr = payload;
         }
         return { ok: true, web: true, reused: true };
       }
@@ -1338,13 +1380,15 @@ class CaptureHost {
         },
       });
       this.ocrWebWin = win;
+      win.pendingOcr = payload;
       win.on('closed', () => {
         if (this.ocrWebWin === win) this.ocrWebWin = null;
       });
       win.loadFile(path.join(__dirname, '..', 'renderer', 'ocr', 'index.html'));
       win.webContents.once('did-finish-load', () => {
         if (win.isDestroyed()) return;
-        win.webContents.send('ocr:data', payload);
+        win.webContents.send('ocr:data', win.pendingOcr);
+        win.pendingOcr = null;
         win.show();
         win.focus();
       });
@@ -1353,18 +1397,6 @@ class CaptureHost {
       console.error('[ocr] WebView OCR 窗口启动失败:', err.message);
       return { ok: false, error: err.message };
     }
-  }
-
-  showNativeOcrFile(imagePath, text) {
-    try {
-      const image = nativeImage.createFromPath(imagePath);
-      if (!image.isEmpty()) {
-        return this.showOcrWebWindow(image.toDataURL(), text);
-      }
-    } catch (err) {
-      console.error('[ocr] 读取图片失败:', err.message);
-    }
-    return { ok: false, error: '图片读取失败' };
   }
 
   showNativeOcrWindow(dataURL, text, prefix = 'ocr', lines = [], options = {}) {
@@ -1462,7 +1494,7 @@ class CaptureHost {
       const handleLine = (line) => {
         if (!line) return;
         if (!isCurrent()) return;   // 旧进程退出的迟到输出，不能影响新进程
-        if (line.includes('OCR init completed')) {
+        if (!this.rapidReady && line.includes('OCR init completed')) {
           this.rapidReady = true;
           finish();
           return;
@@ -1505,6 +1537,11 @@ class CaptureHost {
         if (inflight) { clearTimeout(inflight.timer); inflight.reject(err); }
         for (const item of this.rapidQueue.splice(0)) item.reject(err);
       };
+      proc.stdin.on('error', err => {
+        if (!isCurrent()) return;
+        failAll(err);
+        try { proc.kill(); } catch {}
+      });
       proc.on('error', (err) => { if (isCurrent()) failAll(err); });
       // 进程正常退出也视为失效：不复位的话下次会往死管道里写
       proc.on('exit', (code) => { if (isCurrent()) failAll(new Error(`RapidOCR 已退出 (${code})`)); });
@@ -1529,6 +1566,7 @@ class CaptureHost {
       for (const item of this.rapidQueue.splice(0)) item.reject(err);
       return;
     }
+    const isCurrent = () => this.rapidProcess === proc;
     const item = this.rapidQueue.shift();
     this.rapidInflight = item;
     item.timer = setTimeout(() => {
@@ -1537,7 +1575,7 @@ class CaptureHost {
     }, 20000);
     try {
       proc.stdin.write(`${JSON.stringify({ image_path: item.file })}\n`, (err) => {
-        if (err) this.resetRapidOcr(err);
+        if (err && isCurrent() && this.rapidInflight === item) this.resetRapidOcr(err);
       });
     } catch (err) {
       this.resetRapidOcr(err);
@@ -1622,7 +1660,10 @@ class CaptureHost {
   }
 
   // OCR 窗口里的「屏幕截图」：直接复用原生覆盖层框选，再把结果识别出来
-  async ocrCapture(event) {
+  ocrCapture(event) { return this.withCapture(() => this.selectOcr(event)); }
+
+  async selectOcr(event) {
+    this.ocrSessionId += 1;
     if (!this.nativeOverlay) throw new Error('原生选区不可用');
     const win = BrowserWindow.fromWebContents(event.sender);
     const wasVisible = !!win && !win.isDestroyed() && win.isVisible();
@@ -1645,18 +1686,29 @@ class CaptureHost {
       try { fs.rmSync(selected.path, { force: true }); } catch (_) { /* ignore */ }
     }
     if (!image || image.isEmpty()) return { ok: false, error: '截图失败' };
+    if (selected.action !== 'ocr') {
+      const physical = { x: selected.left, y: selected.top, width: selected.width, height: selected.height };
+      const bounds = selected.action === 'pin' ? screen.screenToDipRect?.(null, physical) || physical : null;
+      if (!['save', 'long'].includes(selected.action)) this.autoSaveCapture(image);
+      return this.handleAction(event, selected.action, image, bounds, physical);
+    }
+    this.autoSaveCapture(image);
     const dataURL = image.toDataURL();
     if (win && !win.isDestroyed()) {
-      win.webContents.send('ocr:data', { dataURL, text: '', lines: [], loading: true, ms: 0, error: '' });
+      win.webContents.send('ocr:data', { dataURL, text: '', lines: [], loading: true, ms: 0, error: '', captureLoading: true });
     }
-    const result = await this.ocrDataURL(dataURL, 'auto');
-    return {
-      ok: true,
-      dataURL,
-      text: String((result && result.text) || ''),
-      lines: Array.isArray(result && result.lines) ? result.lines : [],
-      ms: (result && result.ms) || 0,
-    };
+    try {
+      const result = await this.ocrDataURL(dataURL);
+      return {
+        ok: true,
+        dataURL,
+        text: String((result && result.text) || ''),
+        lines: Array.isArray(result && result.lines) ? result.lines : [],
+        ms: (result && result.ms) || 0,
+      };
+    } catch (err) {
+      return { ok: false, dataURL, error: err && err.message ? err.message : 'OCR 识别失败' };
+    }
   }
 
   async chooseImage(event) {
@@ -1670,15 +1722,15 @@ class CaptureHost {
     const file = result.filePaths[0];
     const stat = fs.statSync(file);
     if (stat.size > 30 * 1024 * 1024) throw new Error('图片超过 30 MB');
-    const image = nativeImage.createFromPath(file);
-    if (image.isEmpty()) throw new Error('无法读取该图片');
+    const image = (/\.bmp$/i.test(file) && loadBmpImage(file)) || nativeImage.createFromPath(file);
+    if (!image || image.isEmpty()) throw new Error('无法读取该图片');
     return { ok: true, path: file, dataURL: image.toDataURL(), width: image.getSize().width, height: image.getSize().height };
   }
 
   async ocrFile(file) {
     if (!file || !fs.existsSync(file)) throw new Error('图片文件不存在');
-    const image = nativeImage.createFromPath(file);
-    if (image.isEmpty()) throw new Error('无法读取该图片');
+    const image = (/\.bmp$/i.test(file) && loadBmpImage(file)) || nativeImage.createFromPath(file);
+    if (!image || image.isEmpty()) throw new Error('无法读取该图片');
     return this.ocrImage(image);
   }
 }

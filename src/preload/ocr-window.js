@@ -15,6 +15,6 @@ contextBridge.exposeInMainWorld('ocr', {
   translate: (text) => ipcRenderer.invoke('ocr:translate', String(text || '')),
   exportCsv: (rows) => ipcRenderer.invoke('ocr:export-csv', rows),
   exportExcel: (rows) => ipcRenderer.invoke('ocr:export-excel', rows),
-  rerun: (dataURL, lang) => ipcRenderer.invoke('ocr:rerun', String(dataURL || ''), String(lang || 'auto')),
+  rerun: (dataURL) => ipcRenderer.invoke('ocr:rerun', dataURL),
   capture: () => ipcRenderer.invoke('ocr:capture'),
 });

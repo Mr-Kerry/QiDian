@@ -102,7 +102,6 @@ static void DeleteSelfRect() {
   if (!file.empty()) DeleteFileW(file.c_str());
 }
 
-static HWND g_pinHwnd = nullptr;
 static Gdiplus::Bitmap* g_image = nullptr;
 static int g_imgW = 0;
 static int g_imgH = 0;
@@ -111,6 +110,7 @@ static std::wstring g_imagePath;
 static int g_opacity = 255;
 static bool g_clickThrough = false;
 static bool g_topmost = true;
+static bool g_trackingMouse = false;
 
 static bool g_dragging = false;
 static POINT g_dragStart{};
@@ -192,10 +192,9 @@ static const UINT_PTR kPillTimer = 8;
 static ULONGLONG g_zoomPillUntil = 0;
 
 static void DestroySurface() {
-  if (!g_surfDc) return;
-  SelectObject(g_surfDc, g_surfOld);
-  DeleteObject(g_surfBmp);
-  DeleteDC(g_surfDc);
+  if (g_surfDc && g_surfOld) SelectObject(g_surfDc, g_surfOld);
+  if (g_surfBmp) DeleteObject(g_surfBmp);
+  if (g_surfDc) DeleteDC(g_surfDc);
   g_surfDc = nullptr;
   g_surfBmp = nullptr;
   g_surfOld = nullptr;
@@ -205,10 +204,9 @@ static void DestroySurface() {
 }
 
 static void DestroySource() {
-  if (!g_srcDc) return;
-  SelectObject(g_srcDc, g_srcOld);
-  DeleteObject(g_srcBmp);
-  DeleteDC(g_srcDc);
+  if (g_srcDc && g_srcOld) SelectObject(g_srcDc, g_srcOld);
+  if (g_srcBmp) DeleteObject(g_srcBmp);
+  if (g_srcDc) DeleteDC(g_srcDc);
   g_srcDc = nullptr;
   g_srcBmp = nullptr;
   g_srcOld = nullptr;
@@ -415,6 +413,7 @@ static void FinishZoom(HWND hwnd) {
   RenderSurface(hwnd, rc.left, rc.top,
                 std::max(1, (int)(rc.right - rc.left) - kShadowPad * 2),
                 std::max(1, (int)(rc.bottom - rc.top) - kShadowPad * 2), false);
+  WriteSelfRect(hwnd);
   SetTimer(hwnd, kPillTimer, 900, nullptr);
 }
 
@@ -455,14 +454,24 @@ static void SetOpacity(HWND hwnd, int value) {
   GetWindowRect(hwnd, &rc);
   PresentSurface(hwnd, rc.left, rc.top, std::max(1, (int)(rc.right - rc.left)), std::max(1, (int)(rc.bottom - rc.top)));
 }
-static void ToggleClickThrough(HWND hwnd) {
-  g_clickThrough = !g_clickThrough;
+static void SetClickThrough(HWND hwnd, bool enabled) {
+  if (g_clickThrough == enabled) return;
+  g_clickThrough = enabled;
+  if (g_clickThrough && (g_trackingMouse || g_hoverWindow || g_hoverCorner != 0)) {
+    g_trackingMouse = false;
+    g_hoverWindow = false;
+    g_hoverCorner = 0;
+    RefreshWindow(hwnd, g_zoomBusy);
+  }
   LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   if (g_clickThrough) ex |= WS_EX_TRANSPARENT;
   else ex &= ~WS_EX_TRANSPARENT;
   SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
   SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+static void ToggleClickThrough(HWND hwnd) {
+  SetClickThrough(hwnd, !g_clickThrough);
 }
 
 // ------------------------------------------------------------------ 复制 / 保存
@@ -492,6 +501,11 @@ static void CopyImage(HWND owner) {
   HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size);
   if (mem) {
     BYTE* out = (BYTE*)GlobalLock(mem);
+    if (!out) {
+      GlobalFree(mem);
+      g_image->UnlockBits(&data);
+      return;
+    }
     BITMAPINFOHEADER* header = (BITMAPINFOHEADER*)out;
     header->biSize = sizeof(BITMAPINFOHEADER);
     header->biWidth = g_imgW;
@@ -508,9 +522,8 @@ static void CopyImage(HWND owner) {
     GlobalUnlock(mem);
     if (OpenClipboard(owner)) {
       EmptyClipboard();
-      SetClipboardData(CF_DIB, mem);
+      if (SetClipboardData(CF_DIB, mem)) mem = nullptr;
       CloseClipboard();
-      mem = nullptr;
     }
   }
   if (mem) GlobalFree(mem);
@@ -550,7 +563,8 @@ static void FitWidth(HWND hwnd, int width) {
   GetWindowRect(hwnd, &rc);
   g_zoom = (double)width / std::max(1, g_imgW);
   DestroySource();  // 旋转/翻转后原图变了，源位图必须重建
-  RenderSurface(hwnd, rc.left - kShadowPad, rc.top - kShadowPad, width, height, false);
+  RenderSurface(hwnd, rc.left, rc.top, width, height, false);
+  WriteSelfRect(hwnd);
 }
 
 // ------------------------------------------------------------------ 绘制
@@ -636,10 +650,10 @@ static void ShowMenu(HWND hwnd) {
   AppendMenuW(menu, MF_STRING, 6, L"水平翻转\tH");
   AppendMenuW(menu, MF_STRING, 7, L"垂直翻转\tV");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, 8, L"放大  Ctrl+滚轮");
-  AppendMenuW(menu, MF_STRING, 9, L"缩小  Ctrl+滚轮");
-  AppendMenuW(menu, MF_STRING, 10, L"透明度 +");
-  AppendMenuW(menu, MF_STRING, 11, L"透明度 -");
+  AppendMenuW(menu, MF_STRING, 8, L"放大\t滚轮");
+  AppendMenuW(menu, MF_STRING, 9, L"缩小\t滚轮");
+  AppendMenuW(menu, MF_STRING, 10, L"透明度 +\tCtrl+滚轮");
+  AppendMenuW(menu, MF_STRING, 11, L"透明度 -\tCtrl+滚轮");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING | (g_clickThrough ? MF_CHECKED : 0), 12, L"鼠标穿透\tCtrl+Alt+T");
   AppendMenuW(menu, MF_STRING | (g_topmost ? MF_CHECKED : 0), 13, L"总在最前\tT");
@@ -659,7 +673,7 @@ static void ShowMenu(HWND hwnd) {
     case 5: {
       RECT rc{};
       GetWindowRect(hwnd, &rc);
-      const int previousHeight = (int)(rc.bottom - rc.top);
+      const int previousHeight = (int)(rc.bottom - rc.top) - 2 * kShadowPad;
       g_image->RotateFlip(Rotate90FlipNone);
       g_imgW = (int)g_image->GetWidth();
       g_imgH = (int)g_image->GetHeight();
@@ -700,6 +714,9 @@ static void ShowMenu(HWND hwnd) {
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_APP + 1:
+      g_trackingMouse = false;
+      g_hoverWindow = false;
+      g_hoverCorner = 0;
       ShowWindow(hwnd, SW_HIDE);
       return 0;
     case WM_APP + 2:
@@ -754,7 +771,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         nx = ix - kShadowPad;
         ny = iy - kShadowPad;
-        SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, nullptr, nx, ny, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
       }
       if (g_resizeCorner) {
@@ -778,6 +795,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       // 悬停光标 + 边框高亮
+      if (!g_trackingMouse) {
+        TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE, hwnd, 0 };
+        if (TrackMouseEvent(&track)) g_trackingMouse = true;
+      }
       POINT p{};
       GetCursorPos(&p);
       POINT client = p;
@@ -796,10 +817,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_MOUSELEAVE:
-      if (g_hoverWindow) {
+      g_trackingMouse = false;
+      if (g_hoverWindow || g_hoverCorner != 0) {
         g_hoverWindow = false;
         g_hoverCorner = 0;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        RefreshWindow(hwnd, g_zoomBusy);
       }
       return 0;
     case WM_LBUTTONDOWN: {
@@ -864,7 +886,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == 'R') {
         RECT rc{};
         GetWindowRect(hwnd, &rc);
-        const int previousHeight = (int)(rc.bottom - rc.top);
+        const int previousHeight = (int)(rc.bottom - rc.top) - 2 * kShadowPad;
         g_image->RotateFlip(Rotate90FlipNone);
         g_imgW = (int)g_image->GetWidth();
         g_imgH = (int)g_image->GetHeight();
@@ -885,9 +907,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP:
       ShowMenu(hwnd);
       return 0;
-    case WM_HOTKEY:
-      if (wp == 1) ToggleClickThrough(hwnd);
-      return 0;
+    case WM_APP + 4: ToggleClickThrough(hwnd); return 0;
+    case WM_APP + 5: SetClickThrough(hwnd, false); return 0;
     case WM_PAINT: {
       // 分层窗口的内容由 UpdateLayeredWindow 整帧提交，这里只需要把无效区域清掉
       PAINTSTRUCT ps{};
@@ -914,7 +935,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return HTCLIENT;
     case WM_DESTROY:
       DeleteSelfRect();
-      UnregisterHotKey(hwnd, 1);
       PostQuitMessage(0);
       return 0;
     default:
@@ -940,7 +960,11 @@ int wmain(int argc, wchar_t** argv) {
   ULONG_PTR token = 0;
   GdiplusStartup(&token, &input, nullptr);
   g_image = Gdiplus::Bitmap::FromFile(argv[1]);
-  if (!g_image || g_image->GetLastStatus() != Ok) return 1;
+  if (!g_image || g_image->GetLastStatus() != Ok) {
+    delete g_image;
+    GdiplusShutdown(token);
+    return 1;
+  }
   g_imgW = (int)g_image->GetWidth();
   g_imgH = (int)g_image->GetHeight();
   EnsureSource();  // 启动就把原图解到 DIB，第一次缩放不再有额外初始化停顿
@@ -992,19 +1016,24 @@ int wmain(int argc, wchar_t** argv) {
                               L"QiDian Pin", WS_POPUP, x - kShadowPad, y - kShadowPad,
                               width + kShadowPad * 2, height + kShadowPad * 2,
                               nullptr, nullptr, wc.hInstance, nullptr);
-  if (!hwnd) return 1;
-  g_pinHwnd = hwnd;
-  //  stdin 控制：hide / show / close，供主进程统一管理所有贴图
-  std::thread([]() {
+  if (!hwnd) {
+    DestroySource();
+    delete g_image;
+    GdiplusShutdown(token);
+    return 1;
+  }
+  //  stdin 控制：hide / show / close / clickthrough，供主进程统一管理所有贴图
+  std::thread([hwnd]() {
     std::string line;
     while (std::getline(std::cin, line)) {
-      if (!g_pinHwnd) continue;
-      if (line.rfind("hide", 0) == 0) PostMessage(g_pinHwnd, WM_APP + 1, 0, 0);
-      else if (line.rfind("show", 0) == 0) PostMessage(g_pinHwnd, WM_APP + 2, 0, 0);
-      else if (line.rfind("close", 0) == 0) PostMessage(g_pinHwnd, WM_APP + 3, 0, 0);
+      if (line.rfind("hide", 0) == 0) PostMessage(hwnd, WM_APP + 1, 0, 0);
+      else if (line.rfind("show", 0) == 0) PostMessage(hwnd, WM_APP + 2, 0, 0);
+      else if (line.rfind("close", 0) == 0) PostMessage(hwnd, WM_APP + 3, 0, 0);
+      else if (line == "clickthrough") PostMessageW(hwnd, WM_APP + 4, 0, 0);
+      else if (line == "unclickthrough") PostMessageW(hwnd, WM_APP + 5, 0, 0);
     }
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
   }).detach();
-  RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT, 'T');
   // 先算好第一帧，再一次性亮出来：不会出现「先出一个空窗口、再补画面」的闪屏
   RenderSurface(hwnd, x - kShadowPad, y - kShadowPad, width, height, false);
   ShowWindow(hwnd, SW_SHOW);
@@ -1017,6 +1046,8 @@ int wmain(int argc, wchar_t** argv) {
     DispatchMessageW(&msg);
   }
 
+  DestroySource();
+  DestroySurface();
   delete g_image;
   GdiplusShutdown(token);
   return 0;

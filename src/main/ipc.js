@@ -162,7 +162,6 @@ function calculate(expr) {
     if ('+-*/%^'.includes(ch)) {
       const isUnary = (ch === '-' || ch === '+') && (prevType === 'start' || prevType === 'op' || prevType === 'lp');
       if (isUnary) {
-        tokens.push({ type: 'num', value: 0 });
         tokens.push({ type: 'op', value: ch === '-' ? 'u-' : 'u+' });
       } else {
         tokens.push({ type: 'op', value: ch });
@@ -252,9 +251,41 @@ function registerIpc(ctx) {
     try { featureHotkeys.registerAll(); } catch (err) { console.error('[hotkey] 刷新插件快捷键失败:', err.message); }
   };
 
+  const isLauncherSender = event => {
+    const win = getLauncher();
+    return win && !win.isDestroyed() && event.sender === win.webContents &&
+      (!event.senderFrame || event.senderFrame === win.webContents.mainFrame);
+  };
+  const openWeb = url => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('仅支持 HTTP/HTTPS 地址');
+    return shell.openExternal(new URL(url).href);
+  };
+  async function withDialog(fn) {
+    ctx.suppressBlur(true);
+    try { return await fn(); } finally { ctx.suppressBlur(false); }
+  }
+
+  async function installPlugin(source, force) {
+    const { optionalPluginsDir, seedPluginsDir } = require('./paths');
+    const { inside } = require('./plugin-manager');
+    const confirm = async meta => {
+      const file = fs.realpathSync(source);
+      if ([optionalPluginsDir(), seedPluginsDir()].some(dir => fs.existsSync(dir) && inside(fs.realpathSync(dir), file))) return true;
+      const answer = await dialog.showMessageBox(getLauncher(), {
+        type: 'warning', title: '安装插件', message: '该插件包含本地脚本（preload），可访问本机系统资源，仅安装你信任的来源',
+        detail: meta.pluginName + '\n' + file, buttons: ['取消', '安装'], defaultId: 0, cancelId: 0,
+      });
+      return answer.response === 1;
+    };
+    const plugin = await pluginManager.install(source, { force, confirm });
+    if (plugin && force) pluginWindows.close(plugin.id);
+    return plugin;
+  }
+
   const handle = (channel, fn) => {
     ipcMain.handle(channel, async (event, ...args) => {
       try {
+        if (!isLauncherSender(event)) return { ok: false, error: '无权调用该接口' };
         return await fn(event, ...args);
       } catch (err) {
         console.error(`[ipc] ${channel}:`, err.message);
@@ -619,9 +650,11 @@ function registerIpc(ctx) {
         case 'install-folder':
           return await installFromDialog('folder');
         case 'open-plugins':
+          hideLauncher();
           await shell.openPath(pluginManager.dir);
           return { ok: true, hide: true };
         case 'open-settings-dir':
+          hideLauncher();
           await shell.openPath(userDataDir());
           return { ok: true, hide: true };
         case 'reindex':
@@ -629,10 +662,17 @@ function registerIpc(ctx) {
             notify(`应用索引已更新：${items.length} 个`);
             send('launcher:refresh');
           });
-          return { ok: true, hide: true, toast: '正在重建应用索引…' };
+          return { ok: true, toast: '正在重建应用索引…' };
         case 'restart':
-          app.relaunch();
-          app.exit(0);
+          if (typeof ctx.relaunchApp === 'function') {
+            await ctx.relaunchApp();
+          } else {
+            await ctx.captureHost?.closeAllPins(true);
+            ctx.captureHost?.closeRapidOcr?.();
+            pluginWindows.closeAll();
+            app.relaunch();
+            app.exit(0);
+          }
           return { ok: true };
         case 'quit':
           app.quit();
@@ -642,7 +682,7 @@ function registerIpc(ctx) {
           setTimeout(() => hideLauncher(), 450);
           return { ok: true, toast: `已复制：${item.payload}` };
         case 'open-url':
-          await shell.openExternal(item.payload);
+          await openWeb(item.payload);
           hideLauncher();
           return { ok: true, hide: true };
         case 'open-web-search': {
@@ -653,7 +693,7 @@ function registerIpc(ctx) {
           const url = template.includes('{q}')
             ? template.replace(/\{q\}/g, encodeURIComponent(String(item.payload || '')))
             : template + encodeURIComponent(String(item.payload || ''));
-          await shell.openExternal(url);
+          await openWeb(url);
           hideLauncher();
           return { ok: true, hide: true };
         }
@@ -671,10 +711,10 @@ function registerIpc(ctx) {
   });
 
   ipcMain.on('launcher:view', (_event, view) => {
-    if (typeof view === 'string' && view) ctx.setLauncherView(view);
+    if (isLauncherSender(_event) && typeof view === 'string' && view) ctx.setLauncherView(view);
   });
 
-  ipcMain.on('launcher:hide', () => hideLauncher());
+  ipcMain.on('launcher:hide', event => isLauncherSender(event) && hideLauncher());
   handle('launcher:hide-sync', () => {
     hideLauncher();
     return { ok: true };
@@ -713,7 +753,8 @@ function registerIpc(ctx) {
   });
 
   handle('market:install', async (event, source, force) => {
-    const plugin = await pluginManager.install(source, { force: !!force });
+    const plugin = await withDialog(() => installPlugin(source, !!force));
+    if (!plugin) return { ok: true, canceled: true };
     refreshFeatureHotkeys();
     send('launcher:refresh');
     return { ok: true, plugin: { id: plugin.id, name: plugin.name, version: plugin.version } };
@@ -722,7 +763,8 @@ function registerIpc(ctx) {
   handle('market:install-optional', async (event, id) => {
     const entry = pluginManager.optionalList().find((x) => x.id === id);
     if (!entry) return { ok: false, error: '推荐插件不存在' };
-    const plugin = await pluginManager.install(entry.source, { force: true });
+    const plugin = await withDialog(() => installPlugin(entry.source, true));
+    if (!plugin) return { ok: true, canceled: true };
     refreshFeatureHotkeys();
     send('launcher:refresh');
     return { ok: true, plugin: { id: plugin.id, name: plugin.name } };
@@ -758,6 +800,7 @@ function registerIpc(ctx) {
 
   handle('market:toggle', (event, id, enabled) => {
     const value = pluginManager.setEnabled(id, !!enabled);
+    if (!value) pluginWindows.close(id);
     refreshFeatureHotkeys();
     send('launcher:refresh');
     return { ok: true, enabled: value };
@@ -808,7 +851,8 @@ function registerIpc(ctx) {
     return result;
   });
 
-  const overlayConfigFile = () => path.join(app.getPath('appData'), 'QiDian', 'overlay.json');
+  const DEFAULT_OVERLAY_TOOL_KEYS = 'vrolaphtmben';
+  const overlayConfigFile = () => path.join(userDataDir(), 'overlay.json');
   const readOverlayConfig = () => {
     try {
       const file = overlayConfigFile();
@@ -820,20 +864,25 @@ function registerIpc(ctx) {
   };
   handle('overlay:get-config', () => {
     const config = readOverlayConfig();
-    const keys = typeof config.toolKeys === 'string' ? config.toolKeys : '';
+    const raw = typeof config.toolKeys === 'string' ? config.toolKeys.toLowerCase().replace(/[^a-z]/g, '') : '';
+    const keys = (raw.length === 12 && new Set(raw).size === 12 && !/[cwg]/.test(raw)) ? raw : DEFAULT_OVERLAY_TOOL_KEYS;
     return { ok: true, toolKeys: keys, config };
   });
   handle('overlay:set-tool-keys', (event, value) => {
     const letters = String(value || '').toUpperCase().replace(/[^A-Z]/g, '');
     if (letters.length !== 12) return { ok: false, error: '需要 12 个字母（A-Z）' };
     if (new Set(letters).size !== 12) return { ok: false, error: '12 个字母不能重复' };
+    if (/[CWG]/.test(letters)) return { ok: false, error: '不能使用保留快捷键 C、W、G' };
+    const file = overlayConfigFile();
+    const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
     try {
-      const file = overlayConfigFile();
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const config = { ...readOverlayConfig(), toolKeys: letters.toLowerCase() };
-      fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n', 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmp, file);
       return { ok: true, toolKeys: config.toolKeys };
     } catch (err) {
+      try { fs.rmSync(tmp, { force: true }); } catch (_) { /* ignore */ }
       return { ok: false, error: err.message };
     }
   });
@@ -852,9 +901,10 @@ function registerIpc(ctx) {
   handle('updater:install', async (event) => {
     if (!updater) return { ok: false, error: '更新器未初始化' };
     const info = (updater.last && updater.last.hasUpdate) ? updater.last : await updater.check({ silent: true });
+    if (info?.error) return info;
     if (!info || !info.ok || !info.hasUpdate) return { ok: false, error: '已是最新版本' };
     const win = BrowserWindow.fromWebContents(event.sender);
-    const answer = await dialog.showMessageBox(win, {
+    const answer = await withDialog(() => dialog.showMessageBox(win, {
       type: 'question',
       buttons: ['立即安装', '稍后'],
       defaultId: 0,
@@ -862,11 +912,17 @@ function registerIpc(ctx) {
       title: '发现新版本',
       message: `发现新版本 ${info.latest}，是否下载并安装？`,
       detail: info.notes || '',
-    });
+    }));
     if (answer.response !== 0) return { ok: true, canceled: true };
+    if (updater.last !== info) return { ok: false, error: '更新信息已变更，请重新检查' };
     await updater.download(info);
     return updater.install();
   });
+
+  handle('settings:choose-dir', () => withDialog(async () => {
+    const result = await dialog.showOpenDialog(getLauncher(), { properties: ['openDirectory', 'createDirectory'] });
+    return result.canceled ? { ok: true, canceled: true } : { ok: true, dir: result.filePaths[0] };
+  }));
 
   handle('settings:set', (event, patch) => {
     if (!patch || typeof patch !== 'object') return { ok: false, error: '参数错误' };
@@ -935,7 +991,9 @@ function registerIpc(ctx) {
     return { ok: false, error: '未知操作' };
   });
 
-  ipcMain.handle('qidian:call', async (event, pluginId, method, args) => {
+  ipcMain.handle('qidian:call', async (event, _claimedId, method, args) => {
+    const pluginId = pluginWindows.getPluginIdByWebContents(event.sender);
+    if (!pluginId) return { ok: false, error: '无权调用该接口' };
     const safeArgs = Array.isArray(args) ? args : [];
     try {
       switch (method) {
@@ -951,23 +1009,31 @@ function registerIpc(ctx) {
         case 'copyFile': {
           const files = (Array.isArray(safeArgs[0]) ? safeArgs[0] : [safeArgs[0]]).filter(Boolean).map(String);
           if (!files.length) return false;
-          clipboard.writeBuffer('FileNameW', Buffer.from(`${files.join('\0')}\0`, 'utf16le'));
+          clipboard.writeBuffer('FileNameW', Buffer.from(`${files.join('\0')}\0\0`, 'utf16le'));
           return true;
         }
         case 'shellOpen': {
           const target = String(safeArgs[0] || '');
-          if (/^https?:/i.test(target)) { await shell.openExternal(target); return true; }
+          if (/^https?:\/\//i.test(target)) { await shell.openExternal(target); return true; }
           if (!fs.existsSync(target)) return false;
           const errMsg = await shell.openPath(target);
           if (errMsg) throw new Error(errMsg);
           return true;
         }
         case 'shellOpenExternal':
-          await shell.openExternal(String(safeArgs[0] || ''));
+          await openWeb(safeArgs[0]);
           return true;
-        case 'shellTrashItem':
-          await shell.trashItem(String(safeArgs[0] || ''));
+        case 'shellTrashItem': {
+          const file = String(safeArgs[0] || '');
+          if (!path.isAbsolute(file) || !fs.existsSync(file)) return false;
+          const answer = await dialog.showMessageBox(BrowserWindow.fromWebContents(event.sender), {
+            type: 'warning', message: '确定移入回收站？', detail: path.resolve(file),
+            buttons: ['取消', '移入回收站'], defaultId: 0, cancelId: 0,
+          });
+          if (answer.response !== 1) return false;
+          await shell.trashItem(file);
           return true;
+        }
         case 'hideMainWindow':
           hideLauncher();
           return true;
@@ -994,25 +1060,31 @@ function registerIpc(ctx) {
           return screen.getCursorScreenPoint();
         case 'screenCapture': {
           const pluginWin = BrowserWindow.fromWebContents(event.sender);
-          const result = await capture.capture({
-            hideWindow: () => { if (pluginWin && !pluginWin.isDestroyed()) pluginWin.hide(); },
-          });
-          if (pluginWin && !pluginWin.isDestroyed()) {
-            pluginWin.show();
-            pluginWin.focus();
+          try {
+            const result = await capture.capture({
+              hideWindow: () => { if (pluginWin && !pluginWin.isDestroyed()) pluginWin.hide(); },
+            });
+            return result ? result.dataURL : null;
+          } finally {
+            if (pluginWin && !pluginWin.isDestroyed()) {
+              pluginWin.show();
+              pluginWin.focus();
+            }
           }
-          return result ? result.dataURL : null;
         }
         case 'captureFullScreen': {
           const pluginWin = BrowserWindow.fromWebContents(event.sender);
-          const result = await capture.captureFull({
-            hideWindow: () => { if (pluginWin && !pluginWin.isDestroyed()) pluginWin.hide(); },
-          });
-          if (pluginWin && !pluginWin.isDestroyed()) {
-            pluginWin.show();
-            pluginWin.focus();
+          try {
+            const result = await capture.captureFull({
+              hideWindow: () => { if (pluginWin && !pluginWin.isDestroyed()) pluginWin.hide(); },
+            });
+            return result ? result.dataURL : null;
+          } finally {
+            if (pluginWin && !pluginWin.isDestroyed()) {
+              pluginWin.show();
+              pluginWin.focus();
+            }
           }
-          return result ? result.dataURL : null;
         }
         case 'setExpendHeight':
           return true;
@@ -1054,7 +1126,8 @@ function registerIpc(ctx) {
       if (result.canceled || !result.filePaths.length) return { ok: true, canceled: true };
       const source = result.filePaths[0];
       try {
-        const plugin = await pluginManager.install(source, { force: false });
+        const plugin = await installPlugin(source, false);
+        if (!plugin) return { ok: true, canceled: true };
         refreshFeatureHotkeys();
         send('launcher:refresh');
         return { ok: true, plugin: { id: plugin.id, name: plugin.name, version: plugin.version }, toast: `已安装：${plugin.name}` };
@@ -1069,7 +1142,8 @@ function registerIpc(ctx) {
           cancelId: 0,
         });
         if (confirm.response !== 1) return { ok: true, canceled: true };
-        const plugin = await pluginManager.install(source, { force: true });
+        const plugin = await installPlugin(source, true);
+        if (!plugin) return { ok: true, canceled: true };
         refreshFeatureHotkeys();
         send('launcher:refresh');
         return { ok: true, plugin: { id: plugin.id, name: plugin.name, version: plugin.version }, toast: `已覆盖安装：${plugin.name}` };

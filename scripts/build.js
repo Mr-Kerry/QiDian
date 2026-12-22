@@ -15,4 +15,5 @@ const child = spawn(process.execPath, [builderCli, ...args], {
   stdio: 'inherit',
   env,
 });
+child.on('error', err => { console.error(err.message); process.exit(1); });
 child.on('close', (code) => process.exit(code == null ? 1 : code));

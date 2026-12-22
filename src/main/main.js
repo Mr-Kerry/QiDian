@@ -25,18 +25,23 @@ app.setAppUserModelId('com.yg.qidian');
 process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
 
 const IS_SELF_TEST = process.argv.includes('--self-test');
+let resolvedUserData = '';
 if (IS_SELF_TEST) {
   // 自检使用独立配置目录，绝不能修改用户的 settings.json / 插件 / 快捷键
-  app.setPath('userData', path.join(os.tmpdir(), 'qidian-selftest-profile'));
+  resolvedUserData = app.isPackaged
+    ? path.join(os.tmpdir(), 'qidian-selftest-profile')
+    : path.join(__dirname, '..', '..', '.scratch', 'selftest-profile');
 } else {
   const appData = app.getPath('appData');
-  app.setPath('userData', path.join(appData, PROFILE_NAME));
+  resolvedUserData = path.join(appData, PROFILE_NAME);
 }
+try { fs.mkdirSync(resolvedUserData, { recursive: true }); } catch (_) { /* ignore */ }
+app.setPath('userData', resolvedUserData);
 
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'appicon',
-    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+    privileges: { standard: true, secure: true, supportFetchAPI: true },
   },
 ]);
 
@@ -100,15 +105,21 @@ function launcherHandle(win) {
 }
 
 // 用原生小工具读真实前台窗口：Electron 的 isFocused 在焦点被系统拒绝时会误报
+let watcherRetries = 0;
+function restartWatcher() {
+  foregroundWatcher = lastForeground = null;
+  if (!quitting && watcherRetries < 3) setTimeout(startForegroundWatcher, 500 * 2 ** watcherRetries++);
+}
+
 function startForegroundWatcher() {
+  if (quitting) return;
   if (process.platform !== 'win32' || foregroundWatcher) return;
   const exe = focusExePath();
   if (!fs.existsSync(exe)) return;
   try {
     foregroundWatcher = spawn(exe, ['--watch'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
   } catch (_) {
-    foregroundWatcher = null;
-    return;
+    return restartWatcher();
   }
   foregroundWatcher.stdout.setEncoding('utf8');
   let pending = '';
@@ -124,8 +135,8 @@ function startForegroundWatcher() {
       idx = pending.indexOf('\n');
     }
   });
-  foregroundWatcher.on('error', () => { foregroundWatcher = null; });
-  foregroundWatcher.on('exit', () => { foregroundWatcher = null; });
+  foregroundWatcher.on('error', err => console.warn('[focus]', err.message));
+  foregroundWatcher.once('close', restartWatcher);
 }
 
 function activateLauncher(win) {
@@ -257,8 +268,9 @@ function createLauncher() {
     try { launcherWin.webContents.send('launcher:hidden'); } catch (_) { /* ignore */ }
   });
 
+  launcherWin.webContents.on('will-navigate', event => event.preventDefault());
   launcherWin.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(err => console.warn(err.message));
     return { action: 'deny' };
   });
 
@@ -298,9 +310,13 @@ function showLauncher(options = {}) {
   const shownPayload = { view: options.view || 'search' };
   // 首次显示时页面可能还没加载完，直接 send 会丢掉事件，界面就空白一片
   if (win.webContents.isLoadingMainFrame()) {
-    win.webContents.once('did-finish-load', () => {
-      if (!win.isDestroyed()) win.webContents.send('launcher:shown', shownPayload);
-    });
+    if (!win.pendingShown) {
+      win.webContents.once('did-finish-load', () => {
+        if (!win.isDestroyed()) win.webContents.send('launcher:shown', win.pendingShown);
+        win.pendingShown = null;
+      });
+    }
+    win.pendingShown = shownPayload;
   } else {
     win.webContents.send('launcher:shown', shownPayload);
   }
@@ -369,33 +385,32 @@ function toggleLauncher() {
 
 function applyHotkey(hotkey) {
   const accelerator = String(hotkey || '').trim();
-  globalShortcut.unregisterAll();
-  hotkeyRegistered = false;
-  activeHotkey = '';
-  if (!accelerator) {
-    return { ok: false, error: '快捷键不能为空' };
-  }
+  const old = activeHotkey;
+  if (old && accelerator === old) return { ok: true, hotkey: old };
+  let error = '';
   try {
-    hotkeyRegistered = globalShortcut.register(accelerator, toggleLauncher);
-  } catch (err) {
-    console.error('[hotkey] 注册异常:', err.message);
-    hotkeyRegistered = false;
+    if (!accelerator || accelerator.split('+').some(key => !key.trim())) error = '快捷键格式无效';
+    else if (featureHotkeys?.conflicts(accelerator) || globalShortcut.isRegistered(accelerator)) error = '快捷键冲突';
+    else if (!globalShortcut.register(accelerator, toggleLauncher)) error = '快捷键注册失败，可能被其它程序占用';
+    else {
+      if (old) globalShortcut.unregister(old);
+      activeHotkey = accelerator;
+    }
+  } catch (err) { error = err.message; }
+  if (error && !old) {
+    const fallback = 'Control+Alt+Space';
+    try {
+      if (!featureHotkeys?.conflicts(fallback) && globalShortcut.register(fallback, toggleLauncher)) {
+        activeHotkey = fallback;
+        error += '，已回退到 Ctrl+Alt+Space';
+      }
+    } catch (_) { /* unavailable */ }
   }
-  if (hotkeyRegistered) {
-    activeHotkey = accelerator;
-    refreshTrayMenu();
-    if (featureHotkeys) featureHotkeys.registerAll();
-    return { ok: true, hotkey: accelerator };
-  }
-  // 回退，保证用户至少还能唤起
-  let fallbackOk = false;
-  if (accelerator !== 'Control+Alt+Space') {
-    try { fallbackOk = globalShortcut.register('Control+Alt+Space', toggleLauncher); } catch (_) { /* ignore */ }
-  }
-  if (fallbackOk) activeHotkey = 'Control+Alt+Space';
+  hotkeyRegistered = !!activeHotkey;
+  captureHost?.registerHotkeys();
+  featureHotkeys?.registerAll();
   refreshTrayMenu();
-  if (featureHotkeys) featureHotkeys.registerAll();
-  return { ok: false, error: `快捷键 ${accelerator} 注册失败（可能被其它程序占用）${fallbackOk ? '，已回退到 Ctrl+Alt+Space' : ''}` };
+  return error ? { ok: false, error } : { ok: true, hotkey: accelerator };
 }
 
 function notify(body, title = APP_NAME) {
@@ -431,7 +446,7 @@ function buildTray() {
             for (const item of items) {
               sub.push({
                 label: `贴图 ${item.index}  ${item.width}×${item.height} @${item.x},${item.y}`,
-                click: () => captureHost.closePin(item.index),
+                click: () => captureHost.closePin(item.id),
               });
             }
             sub.push({ type: 'separator' });
@@ -441,12 +456,13 @@ function buildTray() {
           }
           sub.push({ label: '显示所有贴图', click: () => captureHost.showAllPins() });
           sub.push({ label: '隐藏所有贴图', click: () => captureHost.hideAllPins() });
+          sub.push({ label: '取消所有贴图穿透', click: () => captureHost.disableAllPinClickThrough() });
           sub.push({ label: '关闭所有贴图', click: () => captureHost.closeAllPins() });
           return sub;
         })(),
       },
       { type: 'separator' },
-      { label: '退出', click: () => { quitting = true; app.quit(); } },
+      { label: '退出', click: () => app.quit() },
     ]);
     tray.setContextMenu(menu);
   };
@@ -472,7 +488,7 @@ async function bootstrap() {
   pluginWindows = new PluginWindows({
     settings,
     onChanged: () => {
-      if (quitting) return;
+      if (quitting || IS_SELF_TEST) return;
       const plugin = pluginManager.plugins.find((item) => item.id === 'screenshot');
       if (!plugin || !plugin.enabled) return;
       // 截图窗口关闭后立即在后台预热一个隐藏窗口，下次快捷键仍然很快
@@ -482,7 +498,15 @@ async function bootstrap() {
     },
   });
   capture = new ScreenCapture();
-  captureHost = new CaptureHost({ onCaptureFinished: finishLauncherCapture, nativeOverlay: !IS_SELF_TEST, nativePin: !IS_SELF_TEST, settings, fallbackCapture: IS_SELF_TEST ? null : capture });
+  captureHost = new CaptureHost({
+    onPinsChanged: () => refreshTrayMenu(),
+    onCaptureFinished: finishLauncherCapture,
+    nativeOverlay: !IS_SELF_TEST,
+    nativePin: !IS_SELF_TEST,
+    settings,
+    fallbackCapture: IS_SELF_TEST ? null : capture,
+    isScreenshotSender: (event) => pluginWindows.getPluginIdByWebContents(event.sender) === 'screenshot',
+  });
   captureHost.register();
   try { captureHost.cleanupTempFiles(); } catch (_) { /* ignore */ }
   updater = new Updater({ settings, notify });
@@ -502,7 +526,7 @@ async function bootstrap() {
     setTimeout(() => { updater.check({ silent: true }).catch(() => {}); }, 6000);
   }
   const screenshotPlugin = pluginManager.plugins.find((plugin) => plugin.id === 'screenshot');
-  if (screenshotPlugin) pluginWindows.preloadPlugin(screenshotPlugin);
+  if (!IS_SELF_TEST && screenshotPlugin) pluginWindows.preloadPlugin(screenshotPlugin);
 
   if (!IS_SELF_TEST) {
     // 首次抓屏/首次显示全屏覆盖层会初始化 DWM 与抓屏后端，提前预热掉第一次闪帧
@@ -514,12 +538,29 @@ async function bootstrap() {
   createLauncher();
   buildTray();
 
+  const relaunchApp = async () => {
+    quitting = true;
+    globalShortcut.unregisterAll();
+    try { if (foregroundWatcher) foregroundWatcher.kill(); } catch (_) { /* ignore */ }
+    foregroundWatcher = null;
+    if (captureHost) {
+      try { await captureHost.closeAllPins(true); } catch (_) { /* ignore */ }
+      try { captureHost.closeRapidOcr(); } catch (_) { /* ignore */ }
+    }
+    if (pluginWindows) {
+      try { pluginWindows.closeAll(); } catch (_) { /* ignore */ }
+    }
+    app.relaunch();
+    app.exit(0);
+  };
+
   registerIpc({
     settings,
     pluginManager,
     pluginWindows,
     appIndex,
     capture,
+    captureHost,
     featureHotkeys,
     updater,
     getLauncher,
@@ -527,6 +568,7 @@ async function bootstrap() {
     hideLauncher,
     notify,
     applyHotkey,
+    relaunchApp,
     isHotkeyRegistered: () => hotkeyRegistered,
     getActiveHotkey: () => activeHotkey,
     suppressBlur: (value) => { suppressBlur = !!value; },
@@ -536,7 +578,7 @@ async function bootstrap() {
   const hotkeyResult = applyHotkey(settings.get('hotkey', 'Alt+Space'));
   if (!hotkeyResult.ok) {
     console.error('[hotkey]', hotkeyResult.error);
-    setTimeout(() => notify(`${hotkeyResult.error}。已回退到 Ctrl+Alt+Space。`, '快捷键注册失败'), 1200);
+    setTimeout(() => notify(hotkeyResult.error, '快捷键注册失败'), 1200);
   }
 
   // 失焦隐藏兜底：有些情况下 Windows 不发 blur（例如焦点被系统对话框拿走又还回来），
@@ -555,9 +597,13 @@ async function bootstrap() {
     }
     if (Date.now() - launcherShownAt < 1200) return;
 
+    if (launcherWin.isFocused()) {
+      launcherFocusedAt = Date.now();
+      return;
+    }
+    if (lastForeground === null || handle === null) return;
     const lostFocus = launcherFocusedAt > 0 && Date.now() - launcherFocusedAt > 250;
     const neverFocused = launcherFocusedAt === 0 && Date.now() - launcherShownAt > 3000;
-    if (!lostFocus && !neverFocused && launcherWin.isFocused()) return;
     if (lostFocus || neverFocused) launcherWin.hide();
   }, 300);
 
@@ -578,7 +624,9 @@ async function bootstrap() {
       pluginWindows,
       appIndex,
       capture,
+      captureHost,
       featureHotkeys,
+      updater,
       appRoot: path.join(__dirname, '..', '..'),
     });
     return;
@@ -591,36 +639,44 @@ async function bootstrap() {
   }
 }
 
-app.on('second-instance', (_event, argv) => {
-  if (argv.includes('--hidden')) return;
-  showLauncher();
-});
+if (gotLock) {
+  app.on('second-instance', (_event, argv) => {
+    if (argv.includes('--hidden')) return;
+    showLauncher();
+  });
 
-app.whenReady().then(bootstrap).catch((err) => {
-  console.error('[boot] 启动失败:', err);
-  app.exit(1);
-});
+  app.whenReady().then(bootstrap).catch((err) => {
+    console.error('[boot] 启动失败:', err);
+    app.exit(1);
+  });
 
-app.on('window-all-closed', (event) => {
-  // 常驻托盘，不因窗口全部关闭而退出
-  if (quitting) app.quit();
-});
+  app.on('window-all-closed', (event) => {
+    // 常驻托盘，不因窗口全部关闭而退出
+    if (quitting) app.quit();
+  });
 
-app.on('before-quit', () => {
-  quitting = true;
-  globalShortcut.unregisterAll();
-  if (captureHost) {
-    captureHost.closeRapidOcr();
-  }
-  if (pluginWindows) pluginWindows.closeAll();
-});
+  app.on('before-quit', event => {
+    if (quitting) return;
+    quitting = true;
+    globalShortcut.unregisterAll();
+    if (captureHost) {
+      const pending = captureHost.closeAllPins(true);
+      if (pending?.then) {
+        event.preventDefault();
+        pending.finally(() => app.quit());
+      }
+      captureHost.closeRapidOcr();
+    }
+    if (pluginWindows) pluginWindows.closeAll();
+  });
 
-app.on('will-quit', () => {
-  try { if (foregroundWatcher) foregroundWatcher.kill(); } catch (_) { /* ignore */ }
-  foregroundWatcher = null;
-  globalShortcut.unregisterAll();
-});
+  app.on('will-quit', () => {
+    try { if (foregroundWatcher) foregroundWatcher.kill(); } catch (_) { /* ignore */ }
+    foregroundWatcher = null;
+    globalShortcut.unregisterAll();
+  });
 
-app.on('activate', () => {
-  showLauncher();
-});
+  app.on('activate', () => {
+    showLauncher();
+  });
+}

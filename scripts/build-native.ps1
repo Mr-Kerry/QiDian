@@ -37,17 +37,20 @@ try {
   foreach ($name in $Targets) {
     if (-not $specs.ContainsKey($name)) { throw "未知目标：$name（可选：$($specs.Keys -join ', ')）" }
     $t = $specs[$name]
-    $obj = Join-Path $env:TEMP ("qidian-" + $name + ".obj")
-    $cmd = 'call "{0}" >nul && cl {1} "{2}" /Fo"{3}" /link {4} /OUT:"{5}"' -f `
-      $vcvars, $flags, $t.Source, $obj, $t.Libs, $t.Output
-    Write-Host "==> $name"
-    $out = cmd /c $cmd 2>&1
-    $code = $LASTEXITCODE
-    $out | Where-Object { $_ -match 'error|warning C' } | ForEach-Object { Write-Host "   $_" }
-    if ($code -ne 0) { throw "编译 $name 失败（exit $code）" }
-    $info = Get-Item $t.Output
-    Write-Host ("   OK  {0}  {1:N0} KB  {2}" -f $info.Name, ($info.Length / 1KB), $info.LastWriteTime.ToString('HH:mm:ss'))
-    Remove-Item $obj -Force -ErrorAction SilentlyContinue
+    $obj = Join-Path $env:TEMP "qidian-$name-$PID.obj"
+    try {
+      $cmd = 'call "{0}" >nul && cl {1} "{2}" /Fo"{3}" /link {4} /OUT:"{5}"' -f `
+        $vcvars, $flags, $t.Source, $obj, $t.Libs, $t.Output
+      Write-Host "==> $name"
+      $out = cmd /c $cmd 2>&1
+      $code = $LASTEXITCODE
+      $out | Where-Object { $_ -match 'error|warning C' } | ForEach-Object { Write-Host "   $_" }
+      if ($code -ne 0) { throw "编译 $name 失败（exit $code）" }
+      $info = Get-Item $t.Output
+      Write-Host ("   OK  {0}  {1:N0} KB  {2}" -f $info.Name, ($info.Length / 1KB), $info.LastWriteTime.ToString('HH:mm:ss'))
+    } finally {
+      Remove-Item -LiteralPath $obj -Force -ErrorAction SilentlyContinue
+    }
   }
 } finally {
   $env:Path = $buildPath

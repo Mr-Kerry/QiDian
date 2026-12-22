@@ -19,7 +19,7 @@ class ScreenCapture {
     if (this.registered) return;
     ipcMain.on('overlay:ready', (event) => {
       const session = this.active;
-      if (!session || event.sender !== session.win.webContents) return;
+      if (!session || event.sender !== session.win?.webContents) return;
       if (!session.win.isVisible()) {
         session.win.showInactive();
         session.win.focus();
@@ -28,7 +28,7 @@ class ScreenCapture {
     ipcMain.on('overlay:action', async (event, payload) => {
       const session = this.active;
       if (!session) return;
-      if (event.sender !== session.win.webContents) return;
+      if (event.sender !== session.win?.webContents) return;
       if (!payload || !payload.action) return;
       if (payload.action === 'cancel') {
         session.finish(null);
@@ -42,7 +42,7 @@ class ScreenCapture {
       try {
         if (payload.action === 'copy') {
           const img = nativeImage.createFromDataURL(dataURL);
-          clipboard.writeImage(img);
+          if (session.writeClipboard !== false) clipboard.writeImage(img);
           session.finish({ dataURL, action: 'copy', width: img.getSize().width, height: img.getSize().height });
           return;
         }
@@ -76,7 +76,7 @@ class ScreenCapture {
     this.registered = true;
   }
 
-  async captureFull({ hideWindow } = {}) {
+  async captureFull({ hideWindow, writeClipboard = true } = {}) {
     if (typeof hideWindow === 'function') {
       hideWindow();
       await sleep(160);
@@ -94,7 +94,7 @@ class ScreenCapture {
       const source = sources.find((s) => String(s.display_id) === String(display.id)) || sources[0];
       if (!source || !source.thumbnail || source.thumbnail.isEmpty()) return null;
       const image = source.thumbnail;
-      clipboard.writeImage(image);
+      if (writeClipboard !== false) clipboard.writeImage(image);
       return {
         dataURL: image.toDataURL(),
         action: 'copy',
@@ -107,8 +107,15 @@ class ScreenCapture {
     }
   }
 
-  async capture({ hideWindow } = {}) {
+  async capture({ hideWindow, writeClipboard = true } = {}) {
     if (this.active) return null;
+    const pending = { writeClipboard: writeClipboard !== false };
+    this.active = pending;
+    try { return await this.selectScreen(hideWindow, pending.writeClipboard); }
+    finally { if (this.active === pending) this.active = null; }
+  }
+
+  async selectScreen(hideWindow, writeClipboard = true) {
     if (typeof hideWindow === 'function') {
       hideWindow();
       await sleep(160);
@@ -168,9 +175,10 @@ class ScreenCapture {
         try { fs.rmSync(imgFile, { force: true }); } catch (_) { /* ignore */ }
         resolve(result);
       };
-      this.active = { win: overlay, finish };
+      this.active = { win: overlay, finish, writeClipboard };
 
       overlay.on('closed', () => {
+        try { fs.rmSync(imgFile, { force: true }); } catch (_) { /* ignore */ }
         if (this.active && this.active.win === overlay) {
           this.active = null;
           resolve(null);
@@ -186,6 +194,7 @@ class ScreenCapture {
       overlay.webContents.on('did-finish-load', () => {
         overlay.webContents.send('overlay:init', {
           file: imgFile,
+          fileURL: require('url').pathToFileURL(imgFile).href,
           width: size.width,
           height: size.height,
           displayWidth: display.bounds.width,

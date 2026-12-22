@@ -30,10 +30,43 @@ const state = {
   recordingHandler: null,
   composing: false,
   searchSeq: 0,
+  viewToken: 0,
   settingsSection: 'general',
+  toolKeys: '',
   toastTimer: null,
   version: '',
 };
+
+let dragDepth = 0;
+let fileMenuPaths = [];
+
+function showFileMenu(paths) {
+  fileMenuPaths = paths.slice();
+  els.fileMenuTitle.textContent = paths.length > 1 ? `${paths.length} 个文件` : '文件操作';
+  els.fileMenuPath.textContent = paths.length > 1 ? paths.join('\n') : paths[0];
+  els.fileMenu.classList.remove('hidden');
+}
+
+function hideFileMenu() {
+  els.fileMenu.classList.add('hidden');
+  fileMenuPaths = [];
+}
+
+function hideDropMask() {
+  dragDepth = 0;
+  els.dropMask.classList.add('hidden');
+}
+
+function refreshCurrentView() {
+  if (state.view === 'market') {
+    renderMarket();
+  } else if (state.view === 'settings') {
+    renderSettings();
+  } else if (state.view === 'search') {
+    if (state.query.trim()) runSearch();
+    else renderSearch();
+  }
+}
 
 const els = {
   body: document.body,
@@ -299,7 +332,7 @@ function renderPluginRow(plugin) {
       </div>
       <div class="plugin-actions">
         <label class="switch" title="启用 / 禁用">
-          <input type="checkbox" data-action="toggle-plugin" data-id="${esc(plugin.id)}" ${plugin.enabled ? 'checked' : ''} />
+          <input type="checkbox" data-action="toggle-plugin" data-id="${esc(plugin.id)}" aria-label="启用或禁用 ${esc(plugin.name)}" ${plugin.enabled ? 'checked' : ''} />
           <span></span>
         </label>
         <button class="btn small" data-action="open-plugin" data-id="${esc(plugin.id)}">打开</button>
@@ -396,7 +429,7 @@ function settingsSectionHtml(section, s, data, snapLabel) {
       <div class="field">
         <div class="field-label">${esc(plugin.name)}<small>v${esc(plugin.version || '')} · ${plugin.enabled ? '已启用' : '已禁用'}</small></div>
         <div class="field-control">
-          <label class="switch"><input type="checkbox" data-plugin-toggle="${esc(plugin.id)}" ${plugin.enabled ? 'checked' : ''} /><span></span></label>
+          <label class="switch"><input type="checkbox" data-plugin-toggle="${esc(plugin.id)}" aria-label="启用或禁用 ${esc(plugin.name)}" ${plugin.enabled ? 'checked' : ''} /><span></span></label>
           <button class="btn small" data-action="uninstall" data-id="${esc(plugin.id)}">卸载</button>
         </div>
       </div>`).join('');
@@ -439,7 +472,7 @@ function settingsSectionHtml(section, s, data, snapLabel) {
       <div class="field">
         <div class="field-label">全局快捷键<small>唤起 / 隐藏启动器</small></div>
         <div class="field-control">
-          <input type="text" id="setHotkey" value="${esc(s.hotkey || 'Alt+Space')}" spellcheck="false" />
+          <input type="text" id="setHotkey" aria-label="全局快捷键" value="${esc(s.hotkey || 'Alt+Space')}" spellcheck="false" />
           <button class="btn small" data-action="save-hotkey">保存</button>
           ${data.hotkeyRegistered === false ? `<span class="field-hint" style="color:var(--danger)">注册失败，当前使用 ${esc(prettyHotkey(data.effectiveHotkey || 'Control+Alt+Space'))}</span>` : ''}
         </div>
@@ -447,7 +480,7 @@ function settingsSectionHtml(section, s, data, snapLabel) {
       <div class="field">
         <div class="field-label">主题</div>
         <div class="field-control">
-          <select id="setTheme">
+          <select id="setTheme" aria-label="主题">
             <option value="dark" ${s.theme === 'dark' ? 'selected' : ''}>深色</option>
             <option value="light" ${s.theme === 'light' ? 'selected' : ''}>浅色</option>
           </select>
@@ -456,13 +489,13 @@ function settingsSectionHtml(section, s, data, snapLabel) {
       <div class="field">
         <div class="field-label">失去焦点时隐藏</div>
         <div class="field-control">
-          <label class="switch"><input type="checkbox" id="setHideOnBlur" ${s.hideOnBlur !== false ? 'checked' : ''} /><span></span></label>
+          <label class="switch"><input type="checkbox" id="setHideOnBlur" aria-label="失去焦点时隐藏" ${s.hideOnBlur !== false ? 'checked' : ''} /><span></span></label>
         </div>
       </div>
       <div class="field">
         <div class="field-label">开机自动启动<small>登录后驻留托盘</small></div>
         <div class="field-control">
-          <label class="switch"><input type="checkbox" id="setAutoStart" ${s.autoStart ? 'checked' : ''} /><span></span></label>
+          <label class="switch"><input type="checkbox" id="setAutoStart" aria-label="开机自动启动" ${s.autoStart ? 'checked' : ''} /><span></span></label>
         </div>
       </div>
     </div>
@@ -471,22 +504,42 @@ function settingsSectionHtml(section, s, data, snapLabel) {
       <div class="field">
         <div class="field-label">网页搜索<small>在结果底部显示浏览器搜索入口</small></div>
         <div class="field-control">
-          <label class="switch"><input type="checkbox" id="setWebSearchEnabled" ${s.webSearchEnabled !== false ? 'checked' : ''} /><span></span></label>
+          <label class="switch"><input type="checkbox" id="setWebSearchEnabled" aria-label="网页搜索" ${s.webSearchEnabled !== false ? 'checked' : ''} /><span></span></label>
         </div>
       </div>
       <div class="field ${s.webSearchEnabled === false ? 'field-disabled' : ''}" id="webSearchUrlField">
         <div class="field-label">搜索引擎地址<small>使用浏览器搜索时的网址模板，{q} 为占位符</small></div>
         <div class="field-control">
-          <input type="text" id="setWebSearchUrl" value="${esc(s.webSearchUrl || 'https://www.bing.com/search?q={q}')}" spellcheck="false" ${s.webSearchEnabled === false ? 'disabled' : ''} />
+          <input type="text" id="setWebSearchUrl" aria-label="搜索引擎地址" value="${esc(s.webSearchUrl || 'https://www.bing.com/search?q={q}')}" spellcheck="false" ${s.webSearchEnabled === false ? 'disabled' : ''} />
         </div>
       </div>
     </div>
     <div class="settings-card">
       <h2>截图</h2>
       <div class="field">
-        <div class="field-label">自动保存<small>每次截图额外保存一份到「图片\QiDian」</small></div>
+        <div class="field-label">自动保存<small>每次截图额外保存一份到本地目录</small></div>
         <div class="field-control">
-          <label class="switch"><input type="checkbox" id="setAutoSave" ${s.autoSave ? 'checked' : ''} /><span></span></label>
+          <label class="switch"><input type="checkbox" id="setAutoSave" aria-label="自动保存截图" ${s.autoSave ? 'checked' : ''} /><span></span></label>
+        </div>
+      </div>
+      <div class="field">
+        <div class="field-label">保存目录<small>留空时默认保存到「图片\\QiDian」</small></div>
+        <div class="field-control">
+          <input type="text" id="setAutoSaveDir" aria-label="截图自动保存目录" value="${esc(s.autoSaveDir || '')}" placeholder="默认：图片\\QiDian" spellcheck="false" />
+          <button class="btn small" data-action="choose-autosave-dir">选择目录</button>
+        </div>
+      </div>
+      <div class="field">
+        <div class="field-label">文件名模板<small>支持 %Y %m %d %H %M %S 占位符</small></div>
+        <div class="field-control">
+          <input type="text" id="setAutoSaveTemplate" aria-label="截图文件名模板" value="${esc(s.autoSaveTemplate || 'QiDian_%Y%m%d_%H%M%S')}" spellcheck="false" />
+        </div>
+      </div>
+      <div class="field">
+        <div class="field-label">标注工具快捷键<small>12 个不重复字母（A-Z）</small></div>
+        <div class="field-control">
+          <input type="text" id="setToolKeys" aria-label="标注工具快捷键" maxlength="12" value="${esc(String(state.toolKeys || 'vrolaphtmben').toUpperCase())}" spellcheck="false" />
+          <button class="btn small" data-action="save-tool-keys">保存</button>
         </div>
       </div>
     </div>`;
@@ -507,10 +560,11 @@ function renderSettings() {
         <div class="settings-pane"><div class="settings-card"><h2>插件</h2><div class="settings-note">正在读取插件…</div></div></div>
       </div>`;
     if (!state.marketLoading) {
+      const token = state.viewToken;
       state.marketLoading = true;
       loadMarket().then(() => {
         state.marketLoading = false;
-        if (state.view === 'settings' && state.settingsSection === 'plugins') renderSettings();
+        if (token === state.viewToken && state.view === 'settings' && state.settingsSection === 'plugins') renderSettings();
       });
     }
     bindSettingsEvents();
@@ -524,7 +578,12 @@ function renderSettings() {
   bindSettingsEvents();
 }
 
-let settingsSaveTimer = null;
+const settingsSaveTimers = new Map();
+
+function clearSettingsSaveTimers() {
+  for (const timer of settingsSaveTimers.values()) clearTimeout(timer);
+  settingsSaveTimers.clear();
+}
 
 async function applySettings(patch) {
   const res = await api.settingsSet(patch);
@@ -546,7 +605,12 @@ function bindSettingsEvents() {
   });
   const checkbox = (id, key) => {
     const el = document.getElementById(id);
-    if (el) el.addEventListener('change', () => applySettings({ [key]: !!el.checked }));
+    if (!el) return;
+    el.addEventListener('change', async () => {
+      const next = !!el.checked;
+      const ok = await applySettings({ [key]: next });
+      if (!ok) el.checked = !next;
+    });
   };
   checkbox('setHideOnBlur', 'hideOnBlur');
   checkbox('setAutoStart', 'autoStart');
@@ -568,16 +632,33 @@ function bindSettingsEvents() {
     });
   }
   const themeEl = document.getElementById('setTheme');
-  if (themeEl) themeEl.addEventListener('change', () => applySettings({ theme: themeEl.value }));
+  if (themeEl) {
+    themeEl.addEventListener('change', async () => {
+      const prev = (state.settings && state.settings.theme) || 'dark';
+      const next = themeEl.value;
+      const ok = await applySettings({ theme: next });
+      if (!ok) themeEl.value = prev;
+    });
+  }
   const textSave = (id, key, fallback) => {
     const el = document.getElementById(id);
     if (!el) return;
+    const commit = () => {
+      const prevTimer = settingsSaveTimers.get(key);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        settingsSaveTimers.delete(key);
+      }
+      const value = el.value.trim();
+      applySettings({ [key]: value || fallback });
+    };
     el.addEventListener('input', () => {
-      clearTimeout(settingsSaveTimer);
-      settingsSaveTimer = setTimeout(() => {
-        const value = el.value.trim();
-        applySettings({ [key]: value || fallback });
-      }, 600);
+      const prevTimer = settingsSaveTimers.get(key);
+      if (prevTimer) clearTimeout(prevTimer);
+      settingsSaveTimers.set(key, setTimeout(commit, 600));
+    });
+    el.addEventListener('blur', () => {
+      if (settingsSaveTimers.has(key)) commit();
     });
   };
   els.content.querySelectorAll('[data-plugin-toggle]').forEach((cb) => {
@@ -591,7 +672,9 @@ function bindSettingsEvents() {
       }
       toast(cb.checked ? '已启用' : '已禁用');
       await loadMarket();
-      if (state.view === 'settings' && state.settingsSection === 'plugins') renderSettings();
+      await loadState();
+      await loadHotkeys();
+      refreshCurrentView();
     });
   });
   textSave('setWebSearchUrl', 'webSearchUrl', 'https://www.bing.com/search?q={q}');
@@ -602,7 +685,13 @@ function bindSettingsEvents() {
 /* ---------------- 视图切换 ---------------- */
 async function setView(view, { focus = true } = {}) {
   cancelSearch();
-  if (state.view === 'settings' && view !== 'settings') stopHotkeyRecording();
+  hideFileMenu();
+  hideDropMask();
+  if (state.view === 'settings' && view !== 'settings') {
+    stopHotkeyRecording();
+    clearSettingsSaveTimers();
+  }
+  const token = ++state.viewToken;
   state.view = view;
   api.setView(view);
   const isSearch = view === 'search';
@@ -616,16 +705,20 @@ async function setView(view, { focus = true } = {}) {
   if (view === 'search') {
     if (els.input.value.trim()) await runSearch();
     else renderSearch();
+    if (token !== state.viewToken || state.view !== 'search') return;
     if (focus) els.input.focus();
     return;
   }
   if (view === 'market') {
     els.content.innerHTML = `<div class="empty"><div class="empty-title">正在读取插件…</div></div>`;
     await loadMarket();
+    if (token !== state.viewToken || state.view !== 'market') return;
     renderMarket();
   } else if (view === 'settings') {
     await loadState();
+    if (token !== state.viewToken || state.view !== 'settings') return;
     await loadHotkeys();
+    if (token !== state.viewToken || state.view !== 'settings') return;
     state.settings = state.data ? state.data.settings : state.settings;
     renderSettings();
   }
@@ -739,6 +832,8 @@ async function runItem(item) {
       state.query = '';
       els.input.value = '';
       state.items = [];
+      renderSearch();
+      api.hide();
     }
   } catch (err) {
     toast(`执行失败：${err.message}`, true);
@@ -766,6 +861,8 @@ function bindEvents() {
     }
     if (key === 'Escape') {
       event.preventDefault();
+      if (!els.fileMenu.classList.contains('hidden')) { hideFileMenu(); return; }
+      if (!els.dropMask.classList.contains('hidden')) { hideDropMask(); return; }
       if (state.view !== 'search') { setView('search'); return; }
       if (els.input.value) { els.input.value = ''; state.query = ''; runSearch(); return; }
       api.hide();
@@ -823,6 +920,32 @@ function bindEvents() {
         return;
       }
       if (action === 'save-hotkey') { await saveSettings({ hotkeyOnly: true }); return; }
+      if (action === 'choose-autosave-dir') {
+        const res = await api.chooseAutoSaveDir();
+        if (!res || res.canceled) return;
+        if (res.ok === false) { toast(res.error || '选择目录失败', true); return; }
+        const dir = String(res.dir || '').trim();
+        const ok = await applySettings({ autoSaveDir: dir });
+        if (ok) {
+          const input = document.getElementById('setAutoSaveDir');
+          if (input) input.value = dir;
+          toast('已更新自动保存目录');
+        }
+        return;
+      }
+      if (action === 'save-tool-keys') {
+        const input = document.getElementById('setToolKeys');
+        const value = input ? input.value.trim() : '';
+        const res = await api.overlaySetToolKeys(value);
+        if (res && res.ok) {
+          state.toolKeys = String(res.toolKeys || '');
+          if (input) input.value = state.toolKeys.toUpperCase();
+          toast('标注工具快捷键已保存');
+        } else {
+          toast((res && res.error) || '保存快捷键失败', true);
+        }
+        return;
+      }
       if (action === 'check-update') {
         const status = document.getElementById('updateStatus');
         if (status) status.textContent = '正在检查更新…';
@@ -839,8 +962,14 @@ function bindEvents() {
         }
         if (res.hasUpdate) {
           const install = await api.updaterInstall();
-          if (install && install.ok && !install.canceled) toast('正在安装更新…');
-          else if (install && install.error) toast(install.error, true);
+          if (install && install.canceled) {
+            if (status) status.textContent = `已取消更新（新版本 ${res.latest}）`;
+          } else if (install && install.ok) {
+            toast('正在安装更新…');
+          } else if (install && install.error) {
+            if (status) status.textContent = install.error;
+            toast(install.error, true);
+          }
         }
         return;
       }
@@ -870,8 +999,9 @@ function bindEvents() {
     }
     toast(input.checked ? '插件已启用' : '插件已禁用');
     await loadMarket();
-    renderMarket();
     await loadState();
+    await loadHotkeys();
+    refreshCurrentView();
   });
 
   els.backBtn.addEventListener('click', () => setView('search'));
@@ -894,6 +1024,8 @@ function bindEvents() {
   });
   api.onShown(async (payload) => {
     stopHotkeyRecording();
+    hideFileMenu();
+    hideDropMask();
     // 每次唤起都从干净状态开始：取消待执行/在途的旧搜索并立即清空旧结果，
     // 不能等 loadState() 回来再清（否则旧结果会先露出来，甚至被迟到响应写回）。
     cancelSearch();
@@ -909,6 +1041,9 @@ function bindEvents() {
   });
   api.onHidden(() => {
     cancelSearch();
+    clearSettingsSaveTimers();
+    hideFileMenu();
+    hideDropMask();
     state.composing = false;
     stopHotkeyRecording();
     els.input.value = '';
@@ -919,19 +1054,11 @@ function bindEvents() {
   });
 
   // 拖放安装
-  let dragDepth = 0;
-  let fileMenuPaths = [];
-  function showFileMenu(paths) {
-    fileMenuPaths = paths.slice();
-    els.fileMenuTitle.textContent = paths.length > 1 ? `${paths.length} 个文件` : '文件操作';
-    els.fileMenuPath.textContent = paths.length > 1 ? paths.join('\n') : paths[0];
-    els.fileMenu.classList.remove('hidden');
-  }
-  function hideFileMenu() {
-    els.fileMenu.classList.add('hidden');
-    fileMenuPaths = [];
-  }
   els.fileMenu.addEventListener('click', async (event) => {
+    if (event.target === els.fileMenu) {
+      hideFileMenu();
+      return;
+    }
     const button = event.target.closest('[data-file-action]');
     if (!button) return;
     const action = button.dataset.fileAction;
@@ -961,24 +1088,58 @@ function bindEvents() {
   });
   window.addEventListener('drop', async (event) => {
     event.preventDefault();
-    dragDepth = 0;
-    els.dropMask.classList.add('hidden');
-    const files = Array.from(event.dataTransfer.files || []);
-    const paths = files.map((f) => api.getPathForFile(f)).filter(Boolean);
-    if (!paths.length) { toast('没有识别到有效的文件路径', true); return; }
-    const pluginSources = paths.filter((p) => /\.(upx|zip|asar)$/i.test(p));
-    const otherFiles = paths.filter((p) => !/\.(upx|zip|asar)$/i.test(p));
-    if (pluginSources.length) {
-      for (const source of pluginSources) {
-        const res = await api.marketInstall(source, false);
-        if (res && res.ok) toast(`已安装：${res.plugin.name}`);
-        else if (res && res.code === 'EEXIST') toast('该插件已安装，请先在插件管理中卸载', true);
-        else toast((res && res.error) || '安装失败', true);
+    hideDropMask();
+    const dtItems = Array.from((event.dataTransfer && event.dataTransfer.items) || []);
+    const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+    const entries = files.map((file, idx) => {
+      const filePath = api.getPathForFile(file);
+      let isDir = false;
+      try {
+        const entry = dtItems[idx] && dtItems[idx].webkitGetAsEntry ? dtItems[idx].webkitGetAsEntry() : null;
+        isDir = !!(entry && entry.isDirectory);
+      } catch (_) {
+        isDir = !file.type && file.size === 0 && !/\.[a-z0-9]{1,8}$/i.test(file.name || '');
       }
+      return { path: filePath, isDir };
+    }).filter((item) => item.path);
+    if (!entries.length) { toast('没有识别到有效的文件路径', true); return; }
+
+    const pluginPackages = entries.filter((e) => !e.isDir && /\.(upx|zip|asar)$/i.test(e.path)).map((e) => e.path);
+    const dirCandidates = entries.filter((e) => e.isDir).map((e) => e.path);
+    const otherFiles = entries.filter((e) => !e.isDir && !/\.(upx|zip|asar)$/i.test(e.path)).map((e) => e.path);
+    let installedAny = false;
+
+    for (const source of pluginPackages) {
+      const res = await api.marketInstall(source, false);
+      if (res && res.canceled) continue;
+      if (res && res.ok) {
+        toast(`已安装：${res.plugin.name}`);
+        installedAny = true;
+      } else if (res && res.code === 'EEXIST') {
+        toast('该插件已安装，请先在插件管理中卸载', true);
+      } else {
+        toast((res && res.error) || '安装失败', true);
+      }
+    }
+    for (const dir of dirCandidates) {
+      const res = await api.marketInstall(dir, false);
+      if (res && res.canceled) continue;
+      if (res && res.ok) {
+        toast(`已安装：${res.plugin.name}`);
+        installedAny = true;
+      } else if (res && (res.code === 'ENOMANIFEST' || res.code === 'EBADTYPE')) {
+        otherFiles.push(dir);
+      } else if (res && res.code === 'EEXIST') {
+        toast('该插件已安装，请先在插件管理中卸载', true);
+      } else {
+        toast((res && res.error) || '安装失败', true);
+      }
+    }
+    if (installedAny) {
       await loadMarket();
-      if (state.view === 'market') renderMarket();
       await loadState();
-      if (state.view === 'search') renderSearch();
+      await loadHotkeys();
+      refreshCurrentView();
     }
     if (otherFiles.length) showFileMenu(otherFiles);
   });
@@ -998,9 +1159,9 @@ async function handleInstallResult(res) {
   if (res.ok) {
     toast(res.toast || `已安装：${res.plugin ? res.plugin.name : ''}`);
     await loadMarket();
-    if (state.view === 'market') renderMarket();
     await loadState();
-    if (state.view === 'search') renderSearch();
+    await loadHotkeys();
+    refreshCurrentView();
   } else {
     toast(res.error || '安装失败', true);
   }
@@ -1008,22 +1169,27 @@ async function handleInstallResult(res) {
 
 async function installOptional(id) {
   const res = await api.marketInstallOptional(id);
+  if (res && res.canceled) return;
   if (res && res.ok) {
     toast(`已安装：${res.plugin.name}`);
   } else {
     toast((res && res.error) || '安装失败', true);
   }
   await loadMarket();
-  renderMarket();
   await loadState();
+  await loadHotkeys();
+  refreshCurrentView();
 }
 
 async function uninstallPlugin(id) {
   const res = await api.marketUninstall(id);
-  if (res && res.ok && !res.canceled) toast('插件已卸载');
+  if (res && res.canceled) return;
+  if (res && res.ok) toast('插件已卸载');
+  else if (res && res.ok === false) toast(res.error || '卸载失败', true);
   await loadMarket();
-  renderMarket();
   await loadState();
+  await loadHotkeys();
+  refreshCurrentView();
 }
 
 async function refreshMarket() {

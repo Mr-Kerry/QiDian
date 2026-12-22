@@ -110,57 +110,63 @@ static void PaintHud(HWND hwnd, HDC dc) {
   if (w <= 0 || h <= 0) return;
 
   HDC mem = CreateCompatibleDC(dc);
+  if (!mem) return;
   HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+  if (!bmp) { DeleteDC(mem); return; }
   HGDIOBJ old = SelectObject(mem, bmp);
 
-  Graphics g(mem);
-  g.SetSmoothingMode(SmoothingModeAntiAlias);
-  g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+  {
+    Graphics g(mem);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-  // Clean obsidian card background
-  SolidBrush bg(Color(255, 22, 26, 35));
-  g.FillRectangle(&bg, 0, 0, w, h);
-  Pen border(Color(255, 58, 68, 88), 1.0f);
-  g.DrawRectangle(&border, 0.5f, 0.5f, (REAL)(w - 1), (REAL)(h - 1));
+    // Clean obsidian card background
+    SolidBrush bg(Color(255, 22, 26, 35));
+    g.FillRectangle(&bg, 0, 0, w, h);
+    Pen border(Color(255, 58, 68, 88), 1.0f);
+    g.DrawRectangle(&border, 0.5f, 0.5f, (REAL)(w - 1), (REAL)(h - 1));
 
-  // Pulsing live indicator dot
-  SolidBrush dotHalo(Color(70, 59, 130, 246));
-  SolidBrush dotCore(Color(255, 96, 165, 250));
-  g.FillEllipse(&dotHalo, 12.0f, (REAL)(h / 2 - 7), 14.0f, 14.0f);
-  g.FillEllipse(&dotCore, 15.0f, (REAL)(h / 2 - 4), 8.0f, 8.0f);
+    // Pulsing live indicator dot
+    SolidBrush dotHalo(Color(70, 59, 130, 246));
+    SolidBrush dotCore(Color(255, 96, 165, 250));
+    g.FillEllipse(&dotHalo, 12.0f, (REAL)(h / 2 - 7), 14.0f, 14.0f);
+    g.FillEllipse(&dotCore, 15.0f, (REAL)(h / 2 - 4), 8.0f, 8.0f);
 
-  FontFamily fam(L"Microsoft YaHei UI");
-  Font titleFont(&fam, 12.5f, FontStyleRegular, UnitPixel);
-  Font btnFont(&fam, 12.0f, FontStyleBold, UnitPixel);
+    FontFamily fam(L"Microsoft YaHei UI");
+    Font titleFont(&fam, 12.5f, FontStyleRegular, UnitPixel);
+    Font btnFont(&fam, 12.0f, FontStyleBold, UnitPixel);
 
-  wchar_t status[96]{};
-  swprintf_s(status, L"长截图 · %d 帧 (%d px)", g_hudFrames, g_hudHeight);
-  StringFormat leftFmt;
-  leftFmt.SetAlignment(StringAlignmentNear);
-  leftFmt.SetLineAlignment(StringAlignmentCenter);
-  SolidBrush txtBrush(Color(255, 238, 242, 248));
-  g.DrawString(status, -1, &titleFont, RectF(32.0f, 0.0f, (REAL)(g_finishBtnRect.left - 38), (REAL)h), &leftFmt, &txtBrush);
+    wchar_t status[96]{};
+    swprintf_s(status, L"长截图 · %d 帧 (%d px)", g_hudFrames, g_hudHeight);
+    StringFormat leftFmt;
+    leftFmt.SetAlignment(StringAlignmentNear);
+    leftFmt.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush txtBrush(Color(255, 238, 242, 248));
+    g.DrawString(status, -1, &titleFont, RectF(32.0f, 0.0f, (REAL)(g_finishBtnRect.left - 38), (REAL)h), &leftFmt, &txtBrush);
 
-  StringFormat centerFmt;
-  centerFmt.SetAlignment(StringAlignmentCenter);
-  centerFmt.SetLineAlignment(StringAlignmentCenter);
+    StringFormat centerFmt;
+    centerFmt.SetAlignment(StringAlignmentCenter);
+    centerFmt.SetLineAlignment(StringAlignmentCenter);
 
-  // Finish button (primary sapphire)
-  const RectF finR((REAL)g_finishBtnRect.left, (REAL)g_finishBtnRect.top,
-                   (REAL)(g_finishBtnRect.right - g_finishBtnRect.left),
-                   (REAL)(g_finishBtnRect.bottom - g_finishBtnRect.top));
-  FillRounded(g, finR, 7.0f, g_hudHover == 1 ? Color(255, 59, 130, 246) : Color(255, 37, 99, 235));
-  SolidBrush whiteBrush(Color(255, 255, 255, 255));
-  g.DrawString(L"完成 (Esc)", -1, &btnFont, finR, &centerFmt, &whiteBrush);
+    // Finish button (primary sapphire)
+    const RectF finR((REAL)g_finishBtnRect.left, (REAL)g_finishBtnRect.top,
+                     (REAL)(g_finishBtnRect.right - g_finishBtnRect.left),
+                     (REAL)(g_finishBtnRect.bottom - g_finishBtnRect.top));
+    FillRounded(g, finR, 7.0f, g_hudHover == 1 ? Color(255, 59, 130, 246) : Color(255, 37, 99, 235));
+    SolidBrush whiteBrush(Color(255, 255, 255, 255));
+    g.DrawString(L"完成 (Esc)", -1, &btnFont, finR, &centerFmt, &whiteBrush);
 
-  // Cancel button
-  const RectF canR((REAL)g_cancelBtnRect.left, (REAL)g_cancelBtnRect.top,
-                   (REAL)(g_cancelBtnRect.right - g_cancelBtnRect.left),
-                   (REAL)(g_cancelBtnRect.bottom - g_cancelBtnRect.top));
-  FillRounded(g, canR, 7.0f, g_hudHover == 2 ? Color(255, 52, 60, 78) : Color(255, 34, 40, 54));
-  StrokeRounded(g, canR, 7.0f, Color(255, 68, 78, 98), 1.0f);
-  SolidBrush mutedBrush(Color(255, 206, 214, 228));
-  g.DrawString(L"取消", -1, &titleFont, canR, &centerFmt, &mutedBrush);
+    // Cancel button
+    const RectF canR((REAL)g_cancelBtnRect.left, (REAL)g_cancelBtnRect.top,
+                     (REAL)(g_cancelBtnRect.right - g_cancelBtnRect.left),
+                     (REAL)(g_cancelBtnRect.bottom - g_cancelBtnRect.top));
+    FillRounded(g, canR, 7.0f, g_hudHover == 2 ? Color(255, 52, 60, 78) : Color(255, 34, 40, 54));
+    StrokeRounded(g, canR, 7.0f, Color(255, 68, 78, 98), 1.0f);
+    SolidBrush mutedBrush(Color(255, 206, 214, 228));
+    g.DrawString(L"取消", -1, &titleFont, canR, &centerFmt, &mutedBrush);
+
+    g.Flush(FlushIntentionSync);
+  }
 
   BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
   SelectObject(mem, old);
@@ -320,20 +326,22 @@ static bool InitCapture(const CapRegion& r) {
   ReleaseDC(nullptr, screen);
   if (!g_mem || !g_bmp || !g_bits) return false;
   g_old = SelectObject(g_mem, g_bmp);
-  return true;
+  return g_old && g_old != HGDI_ERROR;
 }
 
 static bool Grab(const CapRegion& r) {
   HDC screen = GetDC(nullptr);
   const BOOL ok = BitBlt(g_mem, 0, 0, r.w, r.h, screen, r.x, r.y, SRCCOPY | CAPTUREBLT);
   ReleaseDC(nullptr, screen);
-  return ok != FALSE;
+  if (!ok || !GdiFlush()) return false;
+  for (size_t i = 3; i < (size_t)g_w * g_h * 4; i += 4) g_bits[i] = 255;
+  return true;
 }
 
 static uint64_t RowHash(const uint8_t* row, int w) {
   uint64_t h = 1469598103934665603ull;
-  const int start = 2;
-  const int end = std::max(start + 1, w - 26);  // 右边留出滚动条宽度
+  const int start = w > 52 ? 2 : 0;
+  const int end = w > 52 ? w - 26 : w;
   for (int x = start; x < end; x += 7) {
     const uint8_t* p = row + (size_t)x * 4;
     h ^= (uint64_t)p[0] + ((uint64_t)p[1] << 8) + ((uint64_t)p[2] << 16);
@@ -383,7 +391,7 @@ static bool SavePng(const std::wstring& file, const std::vector<uint8_t>& canvas
   return bmp.Save(file.c_str(), &png, nullptr) == Ok;
 }
 
-int wmain(int argc, wchar_t** argv) {
+int wmain(int argc, wchar_t** argv) try {
   EnableBestDpiAwareness();
   g_longDebug = GetEnvironmentVariableW(L"QIDIAN_LONGSHOT_DEBUG", nullptr, 0) != 0;
 
@@ -404,7 +412,7 @@ int wmain(int argc, wchar_t** argv) {
     else if (key == L"--step") step = _wtoi(argv[++i]);
     else if (key == L"--wait") waitMs = _wtoi(argv[++i]);
   }
-  if (region.w <= 0 || region.h <= 0 || outFile.empty()) {
+  if (region.w < 4 || region.h < 4 || outFile.empty()) {
     printf("{\"ok\":false,\"error\":\"bad args\"}\n");
     return 1;
   }
@@ -421,22 +429,32 @@ int wmain(int argc, wchar_t** argv) {
 
   GdiplusStartupInput input;
   ULONG_PTR token = 0;
-  GdiplusStartup(&token, &input, nullptr);
+  if (GdiplusStartup(&token, &input, nullptr) != Ok) { puts("{\"ok\":false,\"error\":\"GDI+ startup failed\"}"); return 1; }
+  struct Cleanup {
+    ULONG_PTR token;
+    POINT cursor{};
+    bool restore = false;
+    ~Cleanup() {
+      DestroyHud();
+      if (restore) SetCursorPos(cursor.x, cursor.y);
+      if (g_mem && g_old && g_old != HGDI_ERROR) SelectObject(g_mem, g_old);
+      if (g_bmp) DeleteObject(g_bmp);
+      if (g_mem) DeleteDC(g_mem);
+      GdiplusShutdown(token);
+    }
+  } cleanup{token};
 
   if (!InitCapture(region)) {
     printf("{\"ok\":false,\"error\":\"capture init failed\"}\n");
-    GdiplusShutdown(token);
     return 1;
   }
 
-  // Clear residual Esc/Space/Enter state from overlay trigger before entering loop
-  GetAsyncKeyState(VK_ESCAPE);
-  GetAsyncKeyState(VK_SPACE);
-  GetAsyncKeyState(VK_RETURN);
-
-  // 聚焦目标窗口，把光标放到区域中心，滚动才会落到目标上
-  POINT oldCursor{};
-  GetCursorPos(&oldCursor);
+  while ((GetAsyncKeyState(VK_ESCAPE) | GetAsyncKeyState(VK_SPACE) |
+          GetAsyncKeyState(VK_RETURN)) & 0x8000) Sleep(15);
+  cleanup.restore = GetCursorPos(&cleanup.cursor) != FALSE;
+  if (!cleanup.restore) { puts("{\"ok\":false,\"error\":\"cursor unavailable\"}"); return 1; }
+  step = std::min(step, 120);
+  waitMs = std::min(waitMs, 60000);
   const POINT center{ region.x + region.w / 2, region.y + region.h / 2 };
   HWND target = GetAncestor(WindowFromPoint(center), GA_ROOT);
   if (target) {
@@ -452,7 +470,6 @@ int wmain(int argc, wchar_t** argv) {
   CreateHud(region);
   WaitResponsive(160);
 
-  const HWND initialRoot = GetAncestor(WindowFromPoint(center), GA_ROOT);
   std::vector<uint8_t> canvas;
   int canvasH = 0;
   int frames = 0;
@@ -471,9 +488,7 @@ int wmain(int argc, wchar_t** argv) {
   };
 
   if (!Grab(region)) {
-    DestroyHud();
     printf("{\"ok\":false,\"error\":\"first grab failed\"}\n");
-    GdiplusShutdown(token);
     return 1;
   }
   appendRows(0);
@@ -498,23 +513,33 @@ int wmain(int argc, wchar_t** argv) {
 
   int staticTop = 0;
   int staticBottom = 0;
-  bool footerTrimmed = false;
+  std::vector<uint8_t> footer;
+  int footerRows = 0;
+  bool partial = false;
+  auto scroll = [&](int delta) {
+    int waitTries = 0;
+    while (target && IsWindow(target)) {
+      POINT pt{};
+      if (GetCursorPos(&pt) && GetAncestor(WindowFromPoint(pt), GA_ROOT) == target &&
+          GetAncestor(WindowFromPoint(center), GA_ROOT) == target) {
+        SendWheel(delta);
+        return true;
+      }
+      if (++waitTries > 25) {
+        partial = true;
+        return false;
+      }
+      if (!WaitResponsive(80)) return false;
+    }
+    partial = true;
+    return false;
+  };
   int recoveries = 0;
   int added = 0;
-  for (int iter = 0; iter < 120 && canvasH < maxHeight; ++iter) {
+  int iter = 0;
+  for (; iter < 120 && canvasH < maxHeight; ++iter) {
     if (PollUserStop()) break;
-    const HWND rootNow = GetAncestor(WindowFromPoint(center), GA_ROOT);
-    if (initialRoot && rootNow && rootNow != initialRoot && rootNow != g_hudHwnd) break;
-
-    // If user moved cursor onto our HUD to click Finish/Cancel, pause wheel briefly
-    POINT curPt{};
-    GetCursorPos(&curPt);
-    if (g_hudHwnd && GetAncestor(WindowFromPoint(curPt), GA_ROOT) == g_hudHwnd) {
-      if (!WaitResponsive(80)) break;
-      continue;
-    }
-
-    SendWheel(-120 * step);
+    if (!scroll(-120 * step)) break;
 
     Frame settled;
     bool got = false;
@@ -534,7 +559,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (g_stopRequested || g_cancelRequested) break;
     if (!got) {
-      if (!Grab(region)) break;
+      if (!Grab(region)) { partial = true; break; }
       settled = HashFrame();
     }
 
@@ -565,11 +590,14 @@ int wmain(int argc, wchar_t** argv) {
       scrollH = g_h;
     }
 
-    if (!footerTrimmed && staticBottom > 0 && canvasH > staticBottom + 64) {
-      canvasH -= staticBottom;
+    if (footer.empty() && bottom > 0 && canvasH > bottom + 64) {
+      footerRows = bottom;
+      canvasH -= bottom;
+      footer.assign(canvas.begin() + (size_t)canvasH * g_w * 4, canvas.end());
       canvas.resize((size_t)canvasH * g_w * 4);
-      footerTrimmed = true;
     }
+    bottom = footerRows;
+    scrollH = g_h - top - bottom;
 
     int best = -1;
     const int upper = std::min(canvasH, scrollH);
@@ -584,6 +612,16 @@ int wmain(int argc, wchar_t** argv) {
         ++tested;
       }
       if (tested > 0 && (double)match / tested >= 0.98) {
+        int checked = 0, mismatch = 0;
+        for (int y = 0; y < m; y += std::max(1, m / 48)) {
+          const auto* a = canvas.data() + (size_t)(canvasH - m + y) * g_w * 4;
+          const auto* b = g_bits + (size_t)(top + y) * g_w * 4;
+          for (int x = 0; x < g_w; x += std::max(1, g_w / 64)) {
+            ++checked;
+            if (memcmp(a + 4*x, b + 4*x, 3)) ++mismatch;
+          }
+        }
+        if (mismatch * 50 > checked) continue;
         best = m;
         break;
       }
@@ -591,34 +629,30 @@ int wmain(int argc, wchar_t** argv) {
 
     if (best < 0) {
       if (step > 1 && recoveries < 4) {
-        SendWheel(120 * step);
+        if (!scroll(120 * step)) break;
         if (!WaitResponsive(waitMs + 100)) break;
-        Grab(region);
         step = std::max(1, step - 1);
         ++recoveries;
         continue;
       }
-      added = 0;
-      if (canvasH + scrollH <= maxHeight) {
-        canvas.resize((size_t)(canvasH + scrollH) * g_w * 4);
-        memcpy(canvas.data() + (size_t)canvasH * g_w * 4,
-               g_bits + (size_t)top * g_w * 4,
-               (size_t)scrollH * g_w * 4);
-        canvasH += scrollH;
-        added = scrollH;
-      }
+      partial = true;
+      break;
     } else {
       const int appendFrom = top + best;
       const int appendTo = g_h - bottom;
       const int rows = appendTo - appendFrom;
       added = 0;
-      if (rows > 0 && canvasH + rows <= maxHeight) {
-        canvas.resize((size_t)(canvasH + rows) * g_w * 4);
-        memcpy(canvas.data() + (size_t)canvasH * g_w * 4,
-               g_bits + (size_t)appendFrom * g_w * 4,
-               (size_t)rows * g_w * 4);
-        canvasH += rows;
-        added = rows;
+      if (rows > 0) {
+        if (canvasH + rows + footerRows <= maxHeight) {
+          canvas.resize((size_t)(canvasH + rows) * g_w * 4);
+          memcpy(canvas.data() + (size_t)canvasH * g_w * 4,
+                 g_bits + (size_t)appendFrom * g_w * 4,
+                 (size_t)rows * g_w * 4);
+          canvasH += rows;
+          added = rows;
+        } else {
+          partial = true;
+        }
       }
       if (added > 0) {
         if (added < scrollH / 6 && step > 1) --step;
@@ -630,47 +664,56 @@ int wmain(int argc, wchar_t** argv) {
     UpdateHud(frames, canvasH);
     prev = settled;
   }
+  if (!g_stopRequested && !g_cancelRequested && (iter >= 120 || canvasH >= maxHeight)) {
+    partial = true;
+  }
 
-  DestroyHud();
 
   if (g_cancelRequested) {
-    SetCursorPos(oldCursor.x, oldCursor.y);
     printf("{\"ok\":false,\"canceled\":true}\n");
     fflush(stdout);
-    SelectObject(g_mem, g_old);
-    DeleteObject(g_bmp);
-    DeleteDC(g_mem);
-    GdiplusShutdown(token);
     return 0;
   }
 
-  if (staticBottom > 0 && footerTrimmed && canvasH + staticBottom <= maxHeight) {
-    canvas.resize((size_t)(canvasH + staticBottom) * g_w * 4);
-    memcpy(canvas.data() + (size_t)canvasH * g_w * 4,
-           g_bits + (size_t)(g_h - staticBottom) * g_w * 4,
-           (size_t)staticBottom * g_w * 4);
-    canvasH += staticBottom;
-  }
-  SetCursorPos(oldCursor.x, oldCursor.y);
+  canvas.insert(canvas.end(), footer.begin(), footer.end());
+  canvasH += footerRows;
   if (canvasH < 1) {
     printf("{\"ok\":false,\"error\":\"nothing captured\"}\n");
-    GdiplusShutdown(token);
     return 1;
   }
 
   if (!SavePng(outFile, canvas, g_w, canvasH)) {
-    printf("{\"ok\":false,\"error\":\"save failed\"}\n");
-    GdiplusShutdown(token);
-    return 1;
+    wchar_t profile[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    bool savedFallback = false;
+    if (n > 0 && n < MAX_PATH - 64) {
+      const std::wstring base = std::wstring(profile) + L"\\AppData\\LocalLow";
+      const std::wstring appDir = base + L"\\QiDian";
+      const std::wstring tmpDir = appDir + L"\\Temp";
+      CreateDirectoryW(base.c_str(), nullptr);
+      CreateDirectoryW(appDir.c_str(), nullptr);
+      CreateDirectoryW(tmpDir.c_str(), nullptr);
+      wchar_t fname[96]{};
+      swprintf_s(fname, L"\\qidian-long-%lu-%llu.png",
+                 (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+      const std::wstring alt = tmpDir + fname;
+      if (SavePng(alt, canvas, g_w, canvasH)) {
+        outFile = alt;
+        savedFallback = true;
+      }
+    }
+    if (!savedFallback) {
+      printf("{\"ok\":false,\"error\":\"save failed\"}\n");
+      return 1;
+    }
   }
 
-  printf("{\"ok\":true,\"path\":\"%s\",\"width\":%d,\"height\":%d,\"frames\":%d}\n",
-         JsonEscape(WideToUtf8(outFile)).c_str(), g_w, canvasH, frames);
+  printf("{\"ok\":true,\"path\":\"%s\",\"width\":%d,\"height\":%d,\"frames\":%d,\"partial\":%s}\n",
+         JsonEscape(WideToUtf8(outFile)).c_str(), g_w, canvasH, frames, partial ? "true" : "false");
   fflush(stdout);
 
-  SelectObject(g_mem, g_old);
-  DeleteObject(g_bmp);
-  DeleteDC(g_mem);
-  GdiplusShutdown(token);
   return 0;
+} catch (...) {
+  puts("{\"ok\":false,\"error\":\"capture failed\"}");
+  return 1;
 }

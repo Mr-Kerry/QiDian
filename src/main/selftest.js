@@ -1,25 +1,58 @@
 'use strict';
 
 const fs = require('fs');
+let rawFs = fs;
+try { rawFs = require('original-fs'); } catch (_) { rawFs = fs; }
 const path = require('path');
 const { spawn } = require('child_process');
+const { BrowserWindow, desktopCapturer, globalShortcut, nativeImage, screen } = require('electron');
+const { seedPluginsDir } = require('./paths');
+const { pluginPath } = require('./plugin-manager');
+const { calculate } = require('./ipc');
 
 /**
- * 无交互自检：启动 → 截取启动器/插件管理/设置/插件窗口 → 校验插件 API → 退出。
- * 仅用于开发验证，不影响正常运行。
+ * 无交互端到端自检：
+ * - 在隔离的 --self-test 插件目录中运行，绝不污染仓库 plugins/
+ * - 任一核心检查失败均记录到 meta.errors 并返回非零退出码
+ * - 截图检查关闭系统剪贴板写入，绝不覆盖用户剪贴板
  */
 async function runSelfTest(ctx) {
-  const { app, showLauncher, launcherWin, pluginManager, pluginWindows, appIndex, capture, appRoot, featureHotkeys } = ctx;
+  const {
+    app,
+    showLauncher,
+    launcherWin,
+    pluginManager,
+    pluginWindows,
+    appIndex,
+    capture,
+    captureHost,
+    featureHotkeys,
+    updater,
+    appRoot,
+  } = ctx;
+
   const outDir = app.isPackaged
     ? path.join(app.getPath('temp'), 'qidian-selftest')
     : path.join(appRoot, '.scratch', 'selftest');
   fs.mkdirSync(outDir, { recursive: true });
-  const meta = { startedAt: new Date().toISOString(), steps: [], errors: [], screenshots: [] };
+
+  const meta = { startedAt: new Date().toISOString(), status: 'running', steps: [], errors: [], screenshots: [] };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const log = (step, extra = {}) => {
     meta.steps.push({ step, at: new Date().toISOString(), ...extra });
     console.log(`[selftest] ${step}`, extra.error || '');
+  };
+
+  const fail = (step, error) => {
+    const msg = error && error.message ? error.message : String(error || '未知错误');
+    meta.errors.push({ step, error: msg });
+    log(`${step} FAILED`, { error: msg });
+  };
+
+  const assertCheck = (step, cond, message) => {
+    if (!cond) fail(step, message);
+    return !!cond;
   };
 
   const captureWindow = async (win, name) => {
@@ -31,616 +64,463 @@ async function runSelfTest(ctx) {
     log(`capture ${name}`);
   };
 
+  const tempArtifacts = [];
+
   try {
+    // 0) 确保隔离的 --self-test 插件目录包含内置截图插件副本
+    const seed = seedPluginsDir();
+    if (seed && fs.existsSync(seed)) {
+      pluginManager.ensureDir();
+      for (const entry of fs.readdirSync(seed, { withFileTypes: true })) {
+        const src = path.join(seed, entry.name);
+        const dest = path.join(pluginManager.dir, entry.name);
+        if (!fs.existsSync(dest)) {
+          fs.cpSync(src, dest, { recursive: true });
+        }
+      }
+      pluginManager.scan();
+      if (featureHotkeys) featureHotkeys.registerAll();
+    }
+
+    // 1) 启动器与基础搜索
     showLauncher();
     launcherWin.show();
     launcherWin.focus();
-    await wait(1200);
+    await wait(1000);
     if (launcherWin.webContents.isLoading()) {
       await new Promise((resolve) => launcherWin.webContents.once('did-finish-load', resolve));
-      await wait(600);
+      await wait(500);
     }
-    try { await appIndex.refresh(); } catch (err) { log('app index refresh failed', { error: err.message }); }
+    try { await appIndex.refresh(); } catch (err) { fail('appIndex.refresh', err); }
     await wait(300);
     await captureWindow(launcherWin, '01-launcher-empty.png');
 
     await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setQuery('snip')");
-    await wait(500);
+    await wait(450);
+    meta.snipSearch = await launcherWin.webContents.executeJavaScript(`(() => {
+      const item = document.querySelector('.item');
+      return item ? { title: item.querySelector('.item-title').textContent, sub: item.querySelector('.item-sub').textContent } : null;
+    })()`);
+    assertCheck('snipSearch', !!(meta.snipSearch && meta.snipSearch.title), '搜索 snip 未命中截图插件');
     await captureWindow(launcherWin, '02-launcher-search.png');
 
-    await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setQuery('微信')");
-    await wait(700);
-    meta.wechatSearch = await launcherWin.webContents.executeJavaScript(`(() => {
-      const item = document.querySelector('.item');
-      const img = item ? item.querySelector('img') : null;
-      return { title: item ? item.querySelector('.item-title').textContent : null, iconLoaded: !!(img && img.complete && img.naturalWidth > 0), iconSrc: img ? img.getAttribute('src').slice(0, 80) : null };
-    })()`);
-    log('app icon check', meta.wechatSearch);
-    await captureWindow(launcherWin, '02b-app-icon.png');
-
-    await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setQuery('wx')");
-    await wait(600);
-    meta.pinyinSearch = await launcherWin.webContents.executeJavaScript(`(() => {
-      const item = document.querySelector('.item');
-      const img = item ? item.querySelector('img') : null;
-      return { title: item ? item.querySelector('.item-title').textContent : null, iconLoaded: !!(img && img.complete && img.naturalWidth > 0) };
-    })()`);
-    log('pinyin search', meta.pinyinSearch);
-    await captureWindow(launcherWin, '02c-pinyin-search.png');
-
     await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setQuery('jt')");
-    await wait(500);
+    await wait(400);
     meta.pluginPinyin = await launcherWin.webContents.executeJavaScript(`(() => {
       const item = document.querySelector('.item');
       return item ? { title: item.querySelector('.item-title').textContent, sub: item.querySelector('.item-sub').textContent } : null;
     })()`);
-    log('plugin pinyin search', meta.pluginPinyin);
+    assertCheck('pluginPinyin', !!(meta.pluginPinyin && meta.pluginPinyin.title), '拼音 jt 未命中截图插件');
+    log('plugin pinyin search', meta.pluginPinyin || {});
 
-    await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setQuery('计算器')");
-    await wait(600);
-    meta.uwpIcon = await launcherWin.webContents.executeJavaScript(`(() => {
-      const item = document.querySelector('.item');
-      const img = item ? item.querySelector('img') : null;
-      return { title: item ? item.querySelector('.item-title').textContent : null, iconLoaded: !!(img && img.complete && img.naturalWidth > 0), iconSrc: img ? img.getAttribute('src').slice(0, 80) : null };
-    })()`);
-    log('uwp icon check', meta.uwpIcon);
-    await captureWindow(launcherWin, '02d-uwp-icon.png');
+    // 2) 计算器（含正数和一元负号表达式）
+    const calcCases = [
+      { expr: '1+2*3', expected: '7' },
+      { expr: '-5', expected: '-5' },
+      { expr: '-(2+3)', expected: '-5' },
+    ];
+    meta.calculator = [];
+    for (const tc of calcCases) {
+      await launcherWin.webContents.executeJavaScript(`window.__test && window.__test.setQuery(${JSON.stringify(tc.expr)})`);
+      await wait(350);
+      const got = await launcherWin.webContents.executeJavaScript(`(() => {
+        const item = document.querySelector('.item');
+        return item ? { title: item.querySelector('.item-title').textContent, sub: item.querySelector('.item-sub').textContent } : null;
+      })()`);
+      meta.calculator.push({ expr: tc.expr, expected: tc.expected, got });
+      assertCheck(`calc:${tc.expr}`, got && got.title === tc.expected, `期望 ${tc.expected}，实际 ${got ? got.title : 'null'}`);
+    }
+    assertCheck('calc:unit', calculate('1+-2') === -1 && calculate('-(2+3)') === -5 && calculate('-5') === -5, 'calculate() 负号计算回归失败');
+    log('calculator check', { count: meta.calculator.length });
 
-    await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setQuery('1+2*3')");
-    await wait(500);
-    meta.calculator = await launcherWin.webContents.executeJavaScript(`(() => {
-      const item = document.querySelector('.item');
-      return item ? { title: item.querySelector('.item-title').textContent, sub: item.querySelector('.item-sub').textContent } : null;
-    })()`);
-    log('calculator check', meta.calculator);
-
+    // 3) 市场与设置页（校验截图自动保存目录/模板/标注快捷键设置项存在）
     await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setQuery('')");
-    await wait(200);
+    await wait(150);
     await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setView('market')");
-    await wait(900);
+    await wait(700);
     await captureWindow(launcherWin, '03-market.png');
 
     await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setView('settings')");
     await wait(500);
+    meta.settingsFields = await launcherWin.webContents.executeJavaScript(`({
+      hotkey: !!document.getElementById('setHotkey'),
+      autoSave: !!document.getElementById('setAutoSave'),
+      autoSaveDir: !!document.getElementById('setAutoSaveDir'),
+      autoSaveTemplate: !!document.getElementById('setAutoSaveTemplate'),
+      toolKeys: !!document.getElementById('setToolKeys'),
+      toolKeysValue: document.getElementById('setToolKeys') ? document.getElementById('setToolKeys').value : '',
+    })`);
+    assertCheck(
+      'settingsFields',
+      meta.settingsFields.hotkey && meta.settingsFields.autoSave && meta.settingsFields.autoSaveDir &&
+        meta.settingsFields.autoSaveTemplate && meta.settingsFields.toolKeys &&
+        meta.settingsFields.toolKeysValue === 'VROLAPHTMBEN',
+      `设置页控件或默认快捷键异常: ${JSON.stringify(meta.settingsFields)}`,
+    );
     await captureWindow(launcherWin, '04-settings.png');
 
-    // 插件功能快捷键：设置 / 冲突 / 清除
+    // 4) 插件功能快捷键：设置 / 真实双功能冲突 / UI 录制 / 清除
+    let tempTextkitForHotkey = false;
     try {
       if (!featureHotkeys) throw new Error('快捷键管理器不存在');
+      if (!pluginManager.get('textkit')) {
+        const tk = pluginManager.optionalList().find((p) => p.id === 'textkit');
+        if (tk) {
+          await pluginManager.install(tk.source, { force: true });
+          featureHotkeys.registerAll();
+          tempTextkitForHotkey = true;
+        }
+      }
       const list = featureHotkeys.list();
       meta.hotkeyFeatures = list.items.map((item) => ({ key: item.key, title: item.title, accelerator: item.accelerator }));
+      assertCheck('hotkeyFeatures', list.items.length >= 2, `可用功能不足 2 个: ${list.items.length}`);
+
+      const firstKey = list.items.find((i) => i.key === 'screenshot:snip')?.key || list.items[0].key;
+      const secondKey = list.items.find((i) => i.key !== firstKey)?.key;
       const accelerator = 'Ctrl+Alt+F10';
-      const setResult = featureHotkeys.set('screenshot:snip', accelerator);
+      const setResult = featureHotkeys.set(firstKey, accelerator);
       meta.hotkeySet = setResult;
-      meta.hotkeyRegistered = require('electron').globalShortcut.isRegistered(accelerator);
-      meta.hotkeyConflict = featureHotkeys.set('screenshot:snip-clip', accelerator);
+      meta.hotkeyRegistered = globalShortcut.isRegistered(accelerator);
+      assertCheck('hotkeySet', !!(setResult && setResult.ok && meta.hotkeyRegistered), `快捷键注册失败: ${JSON.stringify(setResult)}`);
+
+      if (secondKey) {
+        meta.hotkeyConflict = featureHotkeys.set(secondKey, accelerator);
+        assertCheck(
+          'hotkeyConflict',
+          meta.hotkeyConflict && meta.hotkeyConflict.ok === false,
+          `冲突快捷键未被拦截: ${JSON.stringify(meta.hotkeyConflict)}`,
+        );
+      }
+
+      // 切换到「快捷键」子页再截屏并测试 UI 录制
       await launcherWin.webContents.executeJavaScript("window.__test && window.__test.refresh()");
-      await wait(300);
-      await launcherWin.webContents.executeJavaScript("const list=document.querySelector('.hotkey-list'); if(list) list.parentElement.scrollIntoView({block:'start'})");
+      await wait(250);
+      await launcherWin.webContents.executeJavaScript("const btn = document.querySelector('[data-settings-section=\"hotkeys\"]'); if (btn) btn.click();");
       await wait(300);
       await captureWindow(launcherWin, '04b-hotkeys.png');
-      log('plugin hotkeys', { registered: meta.hotkeyRegistered, conflict: meta.hotkeyConflict && meta.hotkeyConflict.error });
-      featureHotkeys.clear('screenshot:snip-clip');
-      featureHotkeys.clear('screenshot:snip');
 
-      // 通过设置页录制快捷键（模拟点击 + 按键）
-      await launcherWin.webContents.executeJavaScript("document.querySelector('[data-action=\\\"record-hotkey\\\"]') && document.querySelector('[data-action=\\\"record-hotkey\\\"]').click()");
-      await wait(200);
-      launcherWin.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'F11', modifiers: ['control', 'alt'] });
-      launcherWin.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'F11', modifiers: ['control', 'alt'] });
-      await wait(800);
-      meta.hotkeyUiSet = featureHotkeys.list().items.find((item) => item.key === 'screenshot:snip');
-      log('hotkey recorded from ui', { accelerator: meta.hotkeyUiSet && meta.hotkeyUiSet.accelerator });
-      featureHotkeys.clear('screenshot:snip');
+      featureHotkeys.clear(firstKey);
+      if (secondKey) featureHotkeys.clear(secondKey);
+
+      await launcherWin.webContents.executeJavaScript("window.__test && window.__test.refresh()");
+      await wait(250);
+      const clickedRecord = await launcherWin.webContents.executeJavaScript(`(() => {
+        const btn = document.querySelector('[data-action="record-hotkey"]');
+        if (!btn) return '';
+        btn.click();
+        return btn.dataset.key || '';
+      })()`);
+      assertCheck('hotkeyUiRecordBtn', !!clickedRecord, '快捷键录制按钮不存在');
+      if (clickedRecord) {
+        await wait(150);
+        launcherWin.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'F11', modifiers: ['control', 'alt'] });
+        launcherWin.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'F11', modifiers: ['control', 'alt'] });
+        await wait(600);
+        meta.hotkeyUiSet = featureHotkeys.list().items.find((item) => item.key === clickedRecord);
+        assertCheck(
+          'hotkeyUiRecord',
+          !!(meta.hotkeyUiSet && meta.hotkeyUiSet.accelerator),
+          `UI 录制快捷键未生效: ${JSON.stringify(meta.hotkeyUiSet)}`,
+        );
+        featureHotkeys.clear(clickedRecord);
+      }
+      log('plugin hotkeys', { registered: meta.hotkeyRegistered, conflict: meta.hotkeyConflict && meta.hotkeyConflict.error });
     } catch (err) {
-      meta.hotkeyError = err.message;
-      log('plugin hotkeys failed', { error: err.message });
+      fail('pluginHotkeys', err);
+    } finally {
+      if (tempTextkitForHotkey && pluginManager.get('textkit')) {
+        try { pluginManager.uninstall('textkit'); } catch (_) { /* ignore */ }
+      }
     }
 
-    // 模拟托盘右键菜单打开设置 / 插件管理，验证视图与窗口高度
+    // 5) 托盘视图切换验证
     try {
       showLauncher({ view: 'settings' });
-      await wait(900);
+      await wait(700);
       meta.traySettings = {
         height: launcherWin.getBounds().height,
         title: await launcherWin.webContents.executeJavaScript("document.querySelector('.view-title') ? document.querySelector('.view-title').textContent : ''"),
         cards: await launcherWin.webContents.executeJavaScript("document.querySelectorAll('.settings-card').length"),
       };
+      assertCheck('traySettings', meta.traySettings.title === '设置' && meta.traySettings.cards > 0, `设置页状态异常: ${JSON.stringify(meta.traySettings)}`);
       await captureWindow(launcherWin, '04c-tray-settings.png');
+
       showLauncher({ view: 'market' });
-      await wait(900);
+      await wait(700);
       meta.trayMarket = {
         height: launcherWin.getBounds().height,
         title: await launcherWin.webContents.executeJavaScript("document.querySelector('.view-title') ? document.querySelector('.view-title').textContent : ''"),
         rows: await launcherWin.webContents.executeJavaScript("document.querySelectorAll('.plugin-row').length"),
       };
+      assertCheck('trayMarket', meta.trayMarket.title === '插件管理' && meta.trayMarket.rows > 0, `市场页状态异常: ${JSON.stringify(meta.trayMarket)}`);
       await captureWindow(launcherWin, '04d-tray-market.png');
       log('tray views', { settings: meta.traySettings, market: meta.trayMarket });
     } catch (err) {
-      meta.trayViewError = err.message;
-      log('tray views failed', { error: err.message });
+      fail('trayViews', err);
     }
 
-    // 设置页打开时按截图快捷键：界面不应消失，截图结束后仍保持并重新聚焦
+    // 6) 安全门禁回归：路径穿越拦截 + 更新器 HTTPS/SHA256 强制校验
     try {
-      showLauncher({ view: 'settings' });
-      await wait(900);
-      featureHotkeys.invoke('screenshot:snip');
-      const shotWin = pluginWindows.wins.get('screenshot');
-      for (let i = 0; i < 100; i += 1) {
-        if (shotWin && !shotWin.isDestroyed() && shotWin.isVisible()) break;
-        await wait(30);
+      let traversalBlocked = false;
+      try { pluginPath(pluginManager.dir, '../outside.js'); } catch (_) { traversalBlocked = true; }
+      assertCheck('sec:pluginPathTraversal', traversalBlocked, 'pluginPath 未拦截路径穿越');
+
+      if (updater) {
+        let httpBlocked = false;
+        const prevFeed = updater.feed();
+        try {
+          updater.setFeed('http://example.com/updates');
+          const res = await updater.check({ silent: true });
+          httpBlocked = !!(res && res.ok === false && /HTTPS/i.test(String(res.error || '')));
+        } finally {
+          updater.setFeed(prevFeed);
+        }
+        assertCheck('sec:updaterHttps', httpBlocked, 'Updater 未拦截 HTTP 更新地址');
+
+        let shaBlocked = false;
+        try {
+          await updater.download({ latest: '9.9.9', url: 'https://example.com/a.exe', sha256: '' });
+        } catch (err) {
+          shaBlocked = /SHA256/i.test(err.message);
+        }
+        assertCheck('sec:updaterSha256', shaBlocked, 'Updater 未强制校验 SHA256');
+
+        for (const badVer of ['../evil', '01.2.3', '1.2.3-alpha..1', '1.2.3-01']) {
+          let blocked = false;
+          try {
+            await updater.download({ latest: badVer, url: 'https://example.com/a.exe', sha256: 'a'.repeat(64) });
+          } catch (err) {
+            blocked = /版本/.test(err.message);
+          }
+          assertCheck(`sec:updaterVersion:${badVer}`, blocked, `Updater 未拦截非法版本号 ${badVer}`);
+        }
+        let validMetaReachedUrl = false;
+        try {
+          await updater.download({ latest: '1.2.3-beta.1+build.5', url: 'http://example.com/a.exe', sha256: 'a'.repeat(64) });
+        } catch (err) {
+          validMetaReachedUrl = /HTTPS/i.test(err.message);
+        }
+        assertCheck('sec:updaterSemverPreBuild', validMetaReachedUrl, 'Updater 误拒了合法 SemVer 1.2.3-beta.1+build.5');
       }
-      await wait(350);
-      if (shotWin && !shotWin.isDestroyed()) {
-        shotWin.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-        shotWin.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-      }
-      await wait(1200);
-      meta.captureKeepLauncher = {
-        visible: launcherWin.isVisible(),
-        title: await launcherWin.webContents.executeJavaScript("document.querySelector('.view-title') ? document.querySelector('.view-title').textContent : ''"),
-      };
-      log('capture keeps launcher', meta.captureKeepLauncher);
+      log('security checks', { ok: true });
     } catch (err) {
-      meta.captureKeepLauncher = { error: err.message };
-      log('capture keep launcher failed', { error: err.message });
+      fail('securityChecks', err);
     }
 
-    await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setView('search')");
-    await wait(300);
+    // 7) 原生组件自检：overlay.exe --selftest + applist.exe
+    const runNativeJson = (exePath, args = [], timeoutMs = 20000) => new Promise((resolve) => {
+      let output = '';
+      let settled = false;
+      const finish = (value) => { if (!settled) { settled = true; resolve(value); } };
+      const proc = spawn(exePath, args, {
+        cwd: path.dirname(exePath),
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const timer = setTimeout(() => {
+        try { proc.kill(); } catch (_) { /* ignore */ }
+        finish({ ok: false, error: `${path.basename(exePath)} 超时` });
+      }, timeoutMs);
+      proc.stdout.setEncoding('utf8');
+      proc.stdout.on('data', (chunk) => { output += chunk; });
+      proc.on('error', (err) => { clearTimeout(timer); finish({ ok: false, error: err.message }); });
+      proc.on('exit', () => {
+        clearTimeout(timer);
+        const line = output.split(/\r?\n/).map((item) => item.trim()).filter((item) => item.startsWith('{')).pop();
+        let parsed = null;
+        try { parsed = line ? JSON.parse(line) : null; } catch (_) { parsed = null; }
+        finish(parsed || { ok: false, error: `${path.basename(exePath)} 没有返回合法 JSON` });
+      });
+    });
 
-    const appInfo = await launcherWin.webContents.executeJavaScript(`(() => {
-      const el = document.querySelector('.search-input');
-      return { title: document.title, hasInput: !!el, version: window.__test ? window.__test.version : null };
-    })()`);
-
-    const snip = pluginManager.plugins.find((p) => /screenshot|截图/i.test(`${p.id} ${p.name}`)) || pluginManager.plugins[0];
-    if (!snip) throw new Error('没有可用插件');
-
-    // 原生截图覆盖层：--selftest 跑一遍「选区 → 标注 → 导出」，不依赖键鼠
     try {
       const overlayExe = app.isPackaged
         ? path.join(process.resourcesPath, 'native', 'overlay.exe')
         : path.join(appRoot, 'native', 'overlay', 'overlay.exe');
-      if (!fs.existsSync(overlayExe)) throw new Error('未找到 native/overlay/overlay.exe');
-      const result = await new Promise((resolve) => {
-        let output = '';
-        let settled = false;
-        const finish = (value) => { if (!settled) { settled = true; resolve(value); } };
-        const proc = spawn(overlayExe, ['--selftest'], {
-          cwd: path.dirname(overlayExe),
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        });
-        const timer = setTimeout(() => {
-          try { proc.kill(); } catch (_) { /* ignore */ }
-          finish({ ok: false, error: '覆盖层自检超时' });
-        }, 20000);
-        proc.stdout.setEncoding('utf8');
-        proc.stdout.on('data', (chunk) => { output += chunk; });
-        proc.on('error', (err) => { clearTimeout(timer); finish({ ok: false, error: err.message }); });
-        proc.on('exit', () => {
-          clearTimeout(timer);
-          const line = output.split(/\r?\n/).map((item) => item.trim()).filter((item) => item.startsWith('{')).pop();
-          let parsed = null;
-          try { parsed = line ? JSON.parse(line) : null; } catch (_) { parsed = null; }
-          finish(parsed || { ok: false, error: '覆盖层没有返回结果' });
-        });
-      });
-      meta.nativeOverlay = {
-        ok: !!result.ok,
-        width: result.width,
-        height: result.height,
-      };
+      if (!fs.existsSync(overlayExe)) throw new Error('未找到 overlay.exe');
+      const result = await runNativeJson(overlayExe, ['--selftest']);
+      meta.nativeOverlay = { ok: !!result.ok, check: result.check !== false, width: result.width, height: result.height };
       if (result.path && fs.existsSync(result.path)) {
         meta.nativeOverlay.bytes = fs.statSync(result.path).size;
         fs.copyFileSync(result.path, path.join(outDir, '05j-native-overlay-export.bmp'));
         try { fs.rmSync(result.path, { force: true }); } catch (_) { /* ignore */ }
       }
-      if (!meta.nativeOverlay.ok) meta.errors.push({ step: 'nativeOverlay', error: result.error || '导出失败' });
+      assertCheck('nativeOverlay', meta.nativeOverlay.ok && meta.nativeOverlay.check && meta.nativeOverlay.width > 0, result.error || 'overlay --selftest 失败');
       log('native overlay', meta.nativeOverlay);
     } catch (err) {
-      meta.nativeOverlay = { error: err.message };
-      meta.errors.push({ step: 'nativeOverlay', error: err.message });
-      log('native overlay failed', { error: err.message });
+      fail('nativeOverlay', err);
     }
 
-    const pluginWin = pluginWindows.open(snip, null, { code: '__test', type: 'none', payload: null, from: 'selftest' });
-    await wait(1200);
-    if (!pluginWin || pluginWin.isDestroyed()) {
-      // 截图插件进入后立刻交给原生覆盖层并关闭插件页，这里只记录跳过
-      meta.pluginApi = { skipped: '截图插件已交给原生覆盖层，页面自动关闭' };
-      log('plugin api skipped', meta.pluginApi);
-    } else {
-      const apiCheck = await pluginWin.webContents.executeJavaScript(`(() => {
-        try {
-          const u = window.qidian;
-          u.dbStorage.setItem('selftest', { at: Date.now() });
-          return {
-            hasQidian: !!u,
-            globals: { test: typeof window.__test, screenshot: typeof window.screenshot },
-            appVersion: u.getAppVersion(),
-            appName: u.getAppName(),
-            userData: u.getPath('userData'),
-            storageRoundTrip: u.dbStorage.getItem('selftest'),
-            enterAction: u.getEnterAction(),
-            bodyText: document.body.innerText.slice(0, 180)
-          };
-        } catch (e) { return { error: e.message }; }
-      })()`);
-      meta.pluginApi = apiCheck;
-      log('plugin api', { apiCheck });
-    }
-
-    // 截图插件已改为原生覆盖层：页面不再提供 __test 截图 API 时跳过这些旧用例
-    const pluginTestApi = (!pluginWin || pluginWin.isDestroyed())
-      ? false
-      : await pluginWin.webContents.executeJavaScript('!!(window.__test && window.__test.startCapture)').catch(() => false);
-    const skipStep = () => {
-      const err = new Error('skipped');
-      err.skip = true;
-      return err;
-    };
-
-    // 截图插件：进入全屏截图态 → 拖拽选区 → Enter 复制 → 校验剪贴板
     try {
-      if (!pluginTestApi) throw skipStep();
-      await pluginWin.webContents.executeJavaScript('window.__test.setKeepOpen(true)');
-      launcherWin.hide();
-      pluginWin.hide();
-      await wait(120);
-      const startPromise = pluginWin.webContents.executeJavaScript("window.__test.startCapture('snip')");
-      let firstFrame = null;
-      for (let i = 0; i < 160; i += 1) {
-        if (pluginWin.isVisible()) {
-          await wait(20);
-          firstFrame = await pluginWin.webContents.capturePage();
-          break;
-        }
-        await wait(10);
-      }
-      if (firstFrame && !firstFrame.isEmpty()) {
-        fs.writeFileSync(path.join(outDir, '05a-first-visible.png'), firstFrame.toPNG());
-        meta.firstVisible = { width: firstFrame.getSize().width, height: firstFrame.getSize().height };
-      }
-      const started = await startPromise;
-      await wait(600);
-      meta.pluginCaptureStart = { started, state: await pluginWin.webContents.executeJavaScript('window.__test.state()') };
-      await captureWindow(pluginWin, '05b-plugin-capture.png');
-      const sendInput = (payload) => pluginWin.webContents.sendInputEvent(payload);
-      sendInput({ type: 'mouseDown', x: 300, y: 250, button: 'left', clickCount: 1 });
-      sendInput({ type: 'mouseMove', x: 800, y: 600, moved: true });
-      sendInput({ type: 'mouseUp', x: 800, y: 600, button: 'left', clickCount: 1 });
-      await wait(500);
-      meta.pluginSelection = await pluginWin.webContents.executeJavaScript('window.__test.state()');
-      await captureWindow(pluginWin, '05c-plugin-selection.png');
+      const applistExe = app.isPackaged
+        ? path.join(process.resourcesPath, 'native', 'applist.exe')
+        : path.join(appRoot, 'native', 'applist', 'applist.exe');
+      if (!fs.existsSync(applistExe)) throw new Error('未找到 applist.exe');
+      const result = await runNativeJson(applistExe, []);
+      meta.nativeApplist = { ok: !!result.ok, count: Array.isArray(result.items) ? result.items.length : 0 };
+      assertCheck('nativeApplist', meta.nativeApplist.ok && meta.nativeApplist.count > 0, result.error || 'applist 返回为空');
+      log('native applist', meta.nativeApplist);
+    } catch (err) {
+      fail('nativeApplist', err);
+    }
 
-      // 文字工具：点击选区内应弹出输入框并获得焦点
-      await pluginWin.webContents.executeJavaScript("window.__test.setTool('text')");
-      sendInput({ type: 'mouseDown', x: 600, y: 400, button: 'left', clickCount: 1 });
-      sendInput({ type: 'mouseUp', x: 600, y: 400, button: 'left', clickCount: 1 });
-      await wait(350);
-      meta.textEditor = await pluginWin.webContents.executeJavaScript(`(() => {
-        const box = document.getElementById('textEditor');
-        return {
-          visible: box && !box.classList.contains('hidden'),
-          active: document.activeElement ? document.activeElement.id : '',
-          value: document.getElementById('textInput') ? document.getElementById('textInput').value : '',
+    // 8) 离线 RapidOCR + 现代 OCR 窗口回归（/renderer/ocr/index.html）
+    try {
+      const snip = pluginManager.get('screenshot');
+      const sample = snip ? path.join(snip.base, 'ocr-sample.png') : '';
+      if (captureHost && sample && fs.existsSync(sample)) {
+        const ocrRes = await captureHost.ocrFile(sample);
+        meta.rapidOcr = {
+          ok: !!(ocrRes && ocrRes.ok),
+          textLen: String((ocrRes && ocrRes.text) || '').trim().length,
+          lines: Array.isArray(ocrRes && ocrRes.lines) ? ocrRes.lines.length : 0,
+          ms: ocrRes && ocrRes.ms,
         };
-      })()`);
-      await captureWindow(pluginWin, '05d-text-editor.png');
-      if (meta.textEditor.visible) {
-        await pluginWin.webContents.executeJavaScript(`(() => {
-          const input = document.getElementById('textInput');
-          input.value = 'Hello 启点';
-          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-        })()`);
-        await wait(250);
-        meta.textAdded = await pluginWin.webContents.executeJavaScript('window.__test.state()');
-        await pluginWin.webContents.executeJavaScript('window.__test.applyPreset([])');
-      }
-      log('text tool', { editor: meta.textEditor, added: meta.textAdded && meta.textAdded.ops });
+        assertCheck('rapidOcr', meta.rapidOcr.ok && meta.rapidOcr.textLen > 0, 'RapidOCR 未识别出示例图片文字');
 
-      // 箭头标注 → 导出时合成
-      await pluginWin.webContents.executeJavaScript("window.__test.setTool('arrow')");
-      sendInput({ type: 'mouseDown', x: 360, y: 320, button: 'left', clickCount: 1 });
-      sendInput({ type: 'mouseMove', x: 640, y: 500, moved: true });
-      sendInput({ type: 'mouseUp', x: 640, y: 500, button: 'left', clickCount: 1 });
-      await wait(500);
-      meta.pluginOps = await pluginWin.webContents.executeJavaScript('window.__test.state()');
-      await captureWindow(pluginWin, '05c2-plugin-annotated.png');
-
-      sendInput({ type: 'keyDown', keyCode: 'Enter' });
-      sendInput({ type: 'keyUp', keyCode: 'Enter' });
-      await wait(1400);
-      meta.pluginAfterCopy = await pluginWin.webContents.executeJavaScript('window.__test.state()');
-      const copied = require('electron').clipboard.readImage();
-      meta.pluginClipboard = { empty: copied.isEmpty(), size: copied.getSize() };
-      if (!copied.isEmpty()) fs.writeFileSync(path.join(outDir, '05f-annotated.png'), copied.toPNG());
-      if (!copied.isEmpty()) {
-        const captureUrl = copied.toDataURL();
-        const captureOcr = await pluginWin.webContents.executeJavaScript(`window.__test.ocrDataURL(${JSON.stringify(captureUrl)})`);
-        meta.pluginCaptureOcr = { ok: !!(captureOcr && captureOcr.ok), text: captureOcr && captureOcr.text, ms: captureOcr && captureOcr.ms };
-      }
-      // 截图过程中打开 OCR，关闭 OCR 结果应连同截图覆盖层一起退出
-      await pluginWin.webContents.executeJavaScript("window.__test.startCapture('__test')");
-      await wait(1000);
-      await pluginWin.webContents.executeJavaScript("window.__test.showOcr({ text: 'test', lines: [], lang: 'test' })");
-      await wait(300);
-      await pluginWin.webContents.executeJavaScript("document.getElementById('ocrClose').click()");
-      await wait(900);
-      meta.captureOcrClose = await pluginWin.webContents.executeJavaScript('window.__test.state()');
-      log('plugin capture flow', { selection: meta.pluginSelection.selection, clipboard: meta.pluginClipboard, ocrClosedCapture: meta.captureOcrClose.capture === false });
-    } catch (err) {
-      if (err && err.skip) {
-        meta.pluginCapture = { skipped: true };
-        log('plugin capture flow skipped', {});
-      } else {
-        meta.pluginCaptureError = err.message;
-        log('plugin capture flow failed', { error: err.message });
-      }
-    }
-
-    // OCR：优先用插件自带的示例图片
-    try {
-      if (!pluginTestApi) throw skipStep();
-      const sample = path.join(pluginManager.get(snip.id).base, 'ocr-sample.png');
-      if (!fs.existsSync(sample)) throw new Error('OCR 示例图片不存在');
-      const ocr = await pluginWin.webContents.executeJavaScript(`window.__test.ocrFile(${JSON.stringify(sample)})`);
-      meta.pluginOcr = {
-        ok: !!(ocr && ocr.ok),
-        lang: ocr && ocr.lang,
-        text: ocr && ocr.text,
-        passes: ocr && ocr.passes,
-        variant: ocr && ocr.variant,
-        filtered: ocr && ocr.filtered,
-        ms: ocr && ocr.ms,
-      };
-      log('plugin ocr', { lang: ocr && ocr.lang, ms: ocr && ocr.ms, sample: String(ocr && ocr.text || '').slice(0, 60) });
-      if (ocr && ocr.ok) {
-        const sampleImage = require('electron').nativeImage.createFromPath(sample).toDataURL();
-        await pluginWin.webContents.executeJavaScript(`window.__test.showOcr(${JSON.stringify(ocr)}, ${JSON.stringify(sampleImage)})`);
-        await wait(500);
-        await captureWindow(pluginWin, '05g-plugin-ocr.png');
-        await pluginWin.webContents.executeJavaScript("document.getElementById('ocrClose').click()");
-      }
-
-      // 小型/低分辨率样本回归（仅开发目录存在时）
-      const benchDir = path.join(appRoot, '.scratch', 'ocrbench');
-      if (fs.existsSync(benchDir)) {
-        meta.ocrBench = [];
-        for (const name of ['mixed-small.png', 'cn-small.png', 'en-small.png', 'dark-ui.png', 'two-col.png', 'filetype.png']) {
-          const file = path.join(benchDir, name);
-          if (!fs.existsSync(file)) continue;
-          const result = await pluginWin.webContents.executeJavaScript(`window.__test.ocrFile(${JSON.stringify(file)})`);
-          meta.ocrBench.push({ name, text: result && result.text, ms: result && result.ms, passes: result && result.passes, variant: result && result.variant, filtered: result && result.filtered });
+        const sampleUrl = nativeImage.createFromPath(sample).toDataURL();
+        captureHost.showOcrWebWindow(sampleUrl, ocrRes.text, ocrRes.lines, { ms: ocrRes.ms });
+        await wait(900);
+        const ocrWin = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.webContents.getURL().includes('/renderer/ocr/index.html'));
+        assertCheck('ocrWindow', !!ocrWin, 'OCR 结果窗口 (/renderer/ocr/index.html) 未打开');
+        if (ocrWin) {
+          await captureWindow(ocrWin, '05g-ocr-window.png');
+          meta.ocrWindow = await ocrWin.webContents.executeJavaScript(`({
+            valueLen: (document.getElementById('result')?.value || '').trim().length,
+            hasTablist: !!document.querySelector('[role="tablist"]'),
+          })`);
+          assertCheck('ocrWindowContent', meta.ocrWindow.valueLen > 0 && meta.ocrWindow.hasTablist, `OCR 窗口状态异常: ${JSON.stringify(meta.ocrWindow)}`);
+          // 回归 P1-1：推送 captureLoading 时若当前未处于 capture 态，不得覆盖已有结果或卡在 loading
+          ocrWin.webContents.send('ocr:data', { dataURL: sampleUrl, text: '', lines: [], loading: true, ms: 0, error: '', captureLoading: true });
+          await wait(150);
+          const afterStaleLoading = await ocrWin.webContents.executeJavaScript(`({
+            loadingHidden: document.getElementById('loadingOverlay').hidden,
+            valueLen: (document.getElementById('result')?.value || '').trim().length,
+          })`);
+          assertCheck('ocrStaleCaptureLoading', afterStaleLoading.loadingHidden && afterStaleLoading.valueLen > 0, `过期 captureLoading 破坏了 OCR 状态: ${JSON.stringify(afterStaleLoading)}`);
+          ocrWin.close();
+          await wait(300);
         }
-        log('ocr benchmark', { count: meta.ocrBench.length });
-      }
-    } catch (err) {
-      if (err && err.skip) {
-        meta.pluginOcr = { skipped: true };
-        log('plugin ocr skipped', {});
+        log('rapid ocr & window', meta.rapidOcr);
       } else {
-        meta.pluginOcrError = err.message;
-        log('plugin ocr failed', { error: err.message });
-      }
-    }
-
-    // 钉图窗口
-    try {
-      if (!pluginTestApi) throw skipStep();
-      const img = require('electron').clipboard.readImage();
-      if (!img.isEmpty()) {
-        const dataURL = img.toDataURL();
-        const pin = await pluginWin.webContents.executeJavaScript(`window.__test.pin(${JSON.stringify(dataURL)}, { x: 180, y: 180, width: 300, height: 200 })`);
-        await wait(800);
-        const pinWin = require('electron').BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/pin/'));
-        if (pinWin) {
-          await captureWindow(pinWin, '05e-plugin-pin.png');
-          meta.pinToolbarHidden = await pinWin.webContents.executeJavaScript("document.querySelector('.bar') === null");
-          const dragBefore = pinWin.getBounds();
-          await pinWin.webContents.executeJavaScript(`window.pinAPI.moveTo(${dragBefore.x + 60}, ${dragBefore.y + 40})`);
-          await wait(450);
-          const dragAfter = pinWin.getBounds();
-          meta.pinDrag = {
-            before: dragBefore,
-            after: dragAfter,
-            sizeChanged: dragBefore.width !== dragAfter.width || dragBefore.height !== dragAfter.height,
-            moved: dragBefore.x !== dragAfter.x || dragBefore.y !== dragAfter.y,
-          };
-          const beforeZoom = dragAfter;
-          pinWin.webContents.sendInputEvent({ type: 'mouseWheel', x: 150, y: 100, deltaY: -120, deltaX: 0, canScroll: true });
-          await wait(350);
-          const afterZoom = pinWin.getBounds();
-          meta.pinZoom = { before: beforeZoom, after: afterZoom };
-
-          await pinWin.webContents.executeJavaScript('window.pinAPI.ocr()');
-          await wait(1800);
-          const ocrWin = require('electron').BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/ocr.html'));
-          if (ocrWin) {
-            await captureWindow(ocrWin, '05h-pin-ocr.png');
-            meta.pinOcr = await ocrWin.webContents.executeJavaScript("({ text: document.getElementById('text').value, meta: document.getElementById('meta').textContent })");
-            ocrWin.close();
-            await wait(500);
-            meta.pinOcrClosedPin = pinWin.isDestroyed();
-          } else {
-            meta.pinOcr = { error: 'OCR 窗口未打开' };
-          }
-
-          if (!pinWin.isDestroyed()) {
-            await pinWin.webContents.executeJavaScript("document.getElementById('image').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))");
-            await wait(500);
-            meta.pinDblClickClosed = pinWin.isDestroyed();
-          } else {
-            meta.pinDblClickClosed = true;
-          }
-          meta.pluginPin = { ok: !!(pin && pin.ok), bounds: pin && pin.bounds };
-          log('plugin pin', { ...meta.pluginPin, zoom: meta.pinZoom, ocr: meta.pinOcr, dblclick: meta.pinDblClickClosed });
-        } else {
-          throw new Error('未找到钉图窗口');
-        }
+        log('rapid ocr skipped', { hasHost: !!captureHost, sampleExists: !!(sample && fs.existsSync(sample)) });
       }
     } catch (err) {
-      if (err && err.skip) {
-        meta.pluginPin = { skipped: true };
-        log('plugin pin skipped', {});
-      } else {
-        meta.pluginPinError = err.message;
-        log('plugin pin failed', { error: err.message });
-      }
+      fail('rapidOcr', err);
     }
 
-    const uninstallProbe = null;
-    void uninstallProbe;
-    if (pluginWin && !pluginWin.isDestroyed()) pluginWin.destroy();
-
-    // 真实打开流程：无面板，直接进入截图；Esc 取消后插件窗口自动关闭
-    try {
-      const directWin = pluginWindows.open(snip, null, { code: 'snip-clip', type: 'none', payload: null, from: 'selftest' });
-      meta.pluginVisibleAtOpen = directWin.isVisible();
-      await wait(1600);
-      if (directWin && !directWin.isDestroyed()) {
-        directWin.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-        directWin.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-      }
-      await wait(900);
-      meta.pluginAutoClose = !!(directWin && (directWin.isDestroyed() || !directWin.isVisible()));
-      meta.pluginHiddenAfterCancel = meta.pluginAutoClose;
-      log('plugin auto close', { hidden: meta.pluginAutoClose, visibleAtOpen: meta.pluginVisibleAtOpen });
-    } catch (err) {
-      meta.pluginAutoCloseError = err.message;
-      log('plugin auto close failed', { error: err.message });
-    }
-
-    // 隐藏复用后第二次截图：验证状态已复位、窗口无需重新加载
-    try {
-      const startedAt = Date.now();
-      const secondWin = pluginWindows.open(snip, null, { code: 'snip-clip', type: 'none', payload: null, from: 'selftest' });
-      let visible = false;
-      for (let i = 0; i < 160; i += 1) {
-        if (secondWin && !secondWin.isDestroyed() && secondWin.isVisible()) { visible = true; break; }
-        await wait(10);
-      }
-      meta.pluginSecondCapture = {
-        visible,
-        ms: Date.now() - startedAt,
-        bounds: secondWin && !secondWin.isDestroyed() ? secondWin.getBounds() : null,
-      };
-      if (secondWin && !secondWin.isDestroyed()) {
-        secondWin.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-        secondWin.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-      }
-      await wait(900);
-      meta.pluginSecondHidden = !!(secondWin && (secondWin.isDestroyed() || !secondWin.isVisible()));
-      log('plugin second capture', meta.pluginSecondCapture);
-    } catch (err) {
-      meta.pluginSecondCaptureError = err.message;
-      log('plugin second capture failed', { error: err.message });
-    }
-
-    // 可选插件安装/卸载回归
+    // 9) 可选插件目录 / .upx / .asar 安装与卸载回归
     const optional = pluginManager.optionalList();
     meta.optionalPlugins = optional.map((p) => ({ id: p.id, name: p.name, installed: p.installed }));
     const target = optional.find((p) => p.id === 'textkit' && !p.installed) || optional.find((p) => !p.installed);
+    assertCheck('optionalTarget', !!target, '没有可用的未安装可选插件进行安装回归');
     if (target) {
-      await pluginManager.install(target.source, { force: true });
-      const installed = pluginManager.get(target.id);
-      meta.installTest = { id: target.id, installed: !!installed, features: installed ? installed.features.length : 0 };
-      log('install optional', meta.installTest);
-      await new Promise((r) => setTimeout(r, 300));
-      if (launcherWin && !launcherWin.isDestroyed()) {
-        launcherWin.webContents.executeJavaScript("window.__test && window.__test.refresh()").catch(() => {});
-        await wait(500);
-        await captureWindow(launcherWin, '06-market-installed.png');
-      }
-      if (installed) {
-        const feature = installed.features.find((f) => f.code === 'json') || installed.features[0];
-        const testWin = pluginWindows.open(installed, feature, { code: feature.code, type: 'text', payload: '{"hello":"qidian","plugins":[1,2,3]}', from: 'selftest' });
-        await wait(1200);
-        await captureWindow(testWin, '07-plugin-textkit.png');
-        meta.textkitOutput = await testWin.webContents.executeJavaScript("document.getElementById('output').value");
-        testWin.destroy();
-        log('textkit output', { sample: String(meta.textkitOutput || '').slice(0, 80) });
-      }
-      pluginManager.uninstall(target.id);
-      log('uninstall optional', { id: target.id });
+      try {
+        await pluginManager.install(target.source, { force: true });
+        const installed = pluginManager.get(target.id);
+        meta.installTest = { id: target.id, installed: !!installed, features: installed ? installed.features.length : 0 };
+        assertCheck('installOptional', !!installed, `安装可选插件 ${target.id} 失败`);
+        log('install optional', meta.installTest);
 
-      // .upx / .asar 安装格式回归
+        if (installed) {
+          const feature = installed.features.find((f) => f.code === 'json') || installed.features[0];
+          const testWin = pluginWindows.open(installed, feature, {
+            code: feature.code,
+            type: 'text',
+            payload: '{"hello":"qidian","plugins":[1,2,3]}',
+            from: 'selftest',
+          });
+          await wait(1100);
+          await captureWindow(testWin, '07-plugin-textkit.png');
+          meta.textkitOutput = await testWin.webContents.executeJavaScript("document.getElementById('output').value");
+          assertCheck('textkitOutput', String(meta.textkitOutput || '').includes('"hello": "qidian"'), 'textkit 未正确格式化 JSON');
+          testWin.destroy();
+          log('textkit output', { ok: true });
+        }
+        pluginManager.uninstall(target.id);
+        assertCheck('uninstallOptional', !pluginManager.get(target.id), `卸载可选插件 ${target.id} 失败`);
+      } catch (err) {
+        fail('optionalInstallFlow', err);
+      }
+
       try {
         const AdmZip = require('adm-zip');
         const entry = pluginManager.optionalList().find((p) => p.id === 'textkit');
         if (!entry) throw new Error('未找到 textkit 示例插件');
         const upxPath = path.join(outDir, 'textkit-test.upx');
+        tempArtifacts.push(upxPath);
         const zip = new AdmZip();
         zip.addLocalFolder(entry.source);
         zip.writeZip(upxPath);
         const upxPlugin = await pluginManager.install(upxPath, { force: true });
         meta.upxInstall = { id: upxPlugin.id, name: upxPlugin.name };
-        log('upx install', meta.upxInstall);
+        assertCheck('upxInstall', !!(upxPlugin && upxPlugin.id === 'textkit'), '.upx 安装失败');
         pluginManager.uninstall(upxPlugin.id);
+        log('upx install', meta.upxInstall);
       } catch (err) {
-        meta.upxInstall = { error: err.message };
-        log('upx install failed', { error: err.message });
+        fail('upxInstall', err);
       }
+
       try {
         const asarLib = require('@electron/asar');
         const entry = pluginManager.optionalList().find((p) => p.id === 'sysbox');
         if (!entry) throw new Error('未找到 sysbox 示例插件');
         const asarPath = path.join(outDir, 'sysbox-test.asar');
+        tempArtifacts.push(asarPath);
         await asarLib.createPackage(entry.source, asarPath);
         const asarPlugin = await pluginManager.install(asarPath, { force: true });
         meta.asarInstall = { id: asarPlugin.id, name: asarPlugin.name, packaged: asarPlugin.packaged };
-        log('asar install', meta.asarInstall);
+        assertCheck('asarInstall', !!(asarPlugin && asarPlugin.id === 'sysbox'), '.asar 安装失败');
         pluginManager.uninstall(asarPlugin.id);
+        log('asar install', meta.asarInstall);
       } catch (err) {
-        meta.asarInstall = { error: err.message };
-        log('asar install failed', { error: err.message });
+        fail('asarInstall', err);
       }
     }
 
-    // 内置全屏截图
-    const full = await capture.captureFull({ hideWindow: () => launcherWin.hide() });
+    // 10) 内置全屏截图与兜底选区截图（关闭系统剪贴板写入，避免污染用户剪贴板）
+    const full = await capture.captureFull({ hideWindow: () => launcherWin.hide(), writeClipboard: false });
     meta.fullCapture = full ? { width: full.width, height: full.height, bytes: String(full.dataURL || '').length } : null;
+    assertCheck('fullCapture', !!(full && full.width > 0 && full.height > 0), '内置全屏截图失败');
     log('full capture', meta.fullCapture || {});
 
-    // 内置选区截图：模拟拖拽 → 截图 → Esc 取消
     launcherWin.hide();
-    const shotPromise = capture.capture({ hideWindow: () => launcherWin.hide() });
-    await wait(1100);
-    if (capture.active && capture.active.win && !capture.active.win.isDestroyed()) {
-      const overlayWin = capture.active.win;
+    const shotPromise = capture.capture({ hideWindow: () => launcherWin.hide(), writeClipboard: false });
+    let overlayWin = null;
+    for (let i = 0; i < 80; i += 1) {
+      const candidate = capture.active && capture.active.win;
+      if (candidate && !candidate.isDestroyed() && candidate.isVisible()) {
+        const ready = await candidate.webContents.executeJavaScript('document.getElementById("canvas")?.width > 0').catch(() => false);
+        if (ready) {
+          overlayWin = candidate;
+          break;
+        }
+      }
+      await wait(50);
+    }
+    if (overlayWin && !overlayWin.isDestroyed()) {
+      overlayWin.focus();
+      await wait(150);
       await captureWindow(overlayWin, '08-overlay-empty.png');
       const send = (event) => overlayWin.webContents.sendInputEvent(event);
       send({ type: 'mouseDown', x: 320, y: 260, button: 'left', clickCount: 1 });
       send({ type: 'mouseMove', x: 820, y: 560, moved: true });
       send({ type: 'mouseUp', x: 820, y: 560, button: 'left', clickCount: 1 });
-      await wait(500);
+      await wait(450);
       await captureWindow(overlayWin, '09-overlay-selection.png');
       send({ type: 'keyDown', keyCode: 'Enter' });
       send({ type: 'keyUp', keyCode: 'Enter' });
     }
     const shot = await Promise.race([shotPromise, wait(3000).then(() => null)]);
     meta.selectionCapture = shot ? { width: shot.width, height: shot.height, bytes: String(shot.dataURL || '').length } : null;
-    meta.captureCanceled = shot === null;
+    assertCheck('selectionCapture', !!(shot && shot.width > 0 && shot.height > 0), '兜底选区截图未返回有效图片');
     log('selection capture', meta.selectionCapture || { canceled: true });
     if (capture.active && capture.active.win && !capture.active.win.isDestroyed()) {
       try { capture.active.finish(null); } catch (_) { /* ignore */ }
     }
-    try {
-      const clip = require('electron').clipboard.readImage();
-      meta.clipboardAfterCapture = { empty: clip.isEmpty(), size: clip.getSize() };
-    } catch (_) { /* ignore */ }
-    if (launcherWin && !launcherWin.isDestroyed()) {
-      launcherWin.show();
-      launcherWin.focus();
-      await wait(300);
-    }
 
-    // 内置截图能力只验证抓屏，不弹出选区窗口
+    // 11) 屏幕采集源校验
     meta.screenSource = await (async () => {
-      const { desktopCapturer, screen } = require('electron');
       const point = screen.getCursorScreenPoint();
       const display = screen.getDisplayNearestPoint(point);
       const sources = await desktopCapturer.getSources({
@@ -650,29 +530,32 @@ async function runSelfTest(ctx) {
       const source = sources.find((s) => String(s.display_id) === String(display.id)) || sources[0];
       return source ? { name: source.name, size: source.thumbnail.getSize(), display: display.id } : null;
     })();
+    assertCheck('screenSource', !!(meta.screenSource && meta.screenSource.size.width > 0), '屏幕采集源为空');
 
+    await launcherWin.webContents.executeJavaScript("window.__test && window.__test.setView('search')");
+    await wait(250);
     meta.appCount = appIndex.items.length;
-    meta.appInfo = appInfo;
     meta.plugins = pluginManager.plugins.map((p) => ({ id: p.id, name: p.name, enabled: p.enabled, features: p.features.length }));
-    meta.status = 'ok';
+    meta.status = meta.errors.length === 0 ? 'ok' : 'failed';
   } catch (err) {
     console.error('[selftest] 失败:', err);
+    fail('uncaught', err && err.stack ? err.stack : String(err));
     meta.status = 'failed';
-    meta.errors.push(err && err.stack ? err.stack : String(err));
   } finally {
+    // 清理自检临时打包文件（.asar 需通过 original-fs 绕开 Electron asar 虚拟文件系统）
+    for (const file of tempArtifacts) {
+      try { rawFs.rmSync(file, { force: true }); } catch (_) { /* ignore */ }
+    }
+    // 清理测试时残留的进程内窗口
     try {
-      require('electron').clipboard.writeText('启点 自检完成');
-    } catch (_) { /* ignore */ }
-    // 清理测试时残留的进程内窗口，避免 portable 版自检退出后留下实例
-    try {
-      const keep = new Set();
-      const { BrowserWindow } = require('electron');
       for (const win of BrowserWindow.getAllWindows()) {
-        if (win === launcherWin) keep.add(win.id);
-        else if (!win.isDestroyed()) win.destroy();
+        if (win !== launcherWin && !win.isDestroyed()) win.destroy();
       }
-      void keep;
     } catch (_) { /* ignore */ }
+    try {
+      if (captureHost) captureHost.closeRapidOcr();
+    } catch (_) { /* ignore */ }
+    meta.finishedAt = new Date().toISOString();
     try {
       fs.writeFileSync(path.join(outDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
     } catch (_) { /* ignore */ }
@@ -683,5 +566,3 @@ async function runSelfTest(ctx) {
 }
 
 module.exports = { runSelfTest };
-
-

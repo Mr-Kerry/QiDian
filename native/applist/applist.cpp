@@ -61,18 +61,11 @@ static std::string JsonEscape(const std::string& s) {
 }
 
 static std::wstring SafeFileKey(const std::wstring& key) {
-  std::wstring out;
-  out.reserve(key.size());
-  for (wchar_t c : key) {
-    if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
-        c == L'.' || c == L'-' || c == L'_' || c == L'!') {
-      out += c;
-    } else {
-      out += L'_';
-    }
-    if (out.size() >= 120) break;
-  }
-  return out.empty() ? L"uwp" : out;
+  unsigned long long hash = 14695981039346656037ull;
+  for (unsigned char c : WideToUtf8(key)) hash = (hash ^ c) * 1099511628211ull;
+  wchar_t file[32];
+  swprintf_s(file, L"uwp-%016llx", hash);
+  return file;
 }
 
 static bool GetEncoderClsid(const WCHAR* mime, CLSID* clsid) {
@@ -129,12 +122,14 @@ static bool SaveIcon(IShellItem* item, const std::wstring& dir, const std::wstri
       ReleaseDC(nullptr, screenDc);
       if (lines == h) {
         bool hasAlpha = false;
+        int transparentPixels = 0;
         for (size_t i = 3; i < bits.size(); i += 4) {
-          if (bits[i] != 0) { hasAlpha = true; break; }
+          if (bits[i] != 0) hasAlpha = true;
+          if (bits[i] < 250) ++transparentPixels;
         }
         // 部分 UWP 图标是"透明底纯黑字形"（ChatGPT/Nahimic/Dolby 等），
-        // 放在深色启动器上会看不见。给这类图标补一个深色圆角底并反白字形。
-        bool darkGlyph = hasAlpha;
+        // 放在深色启动器上会看不见。仅对真正包含透明背景像素的纯暗字形补底反白。
+        bool darkGlyph = hasAlpha && transparentPixels > 0;
         int visiblePixels = 0;
         for (size_t i = 0; i < bits.size(); i += 4) {
           if (bits[i + 3] < 8) continue;
@@ -217,7 +212,10 @@ int wmain(int argc, wchar_t** argv) {
       HICON large = nullptr;
       HICON smallIcon = nullptr;
       UINT e = ExtractIconExW(iconFile.c_str(), iconIndex, &large, &smallIcon, 1);
-      if (large) hicon = large;
+      if (large) {
+        hicon = large;
+        if (smallIcon && smallIcon != large) DestroyIcon(smallIcon);
+      }
       else if (smallIcon) hicon = smallIcon;
       if (e == 0 && !hicon) {
         GdiplusShutdown(token);
@@ -245,14 +243,14 @@ int wmain(int argc, wchar_t** argv) {
   }
 
   std::vector<std::pair<std::wstring, std::pair<std::wstring, std::wstring>>> items;  // aumid -> (name, icon)
-
+  bool complete = false;
   IShellItem* folder = nullptr;
   HRESULT hr = SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&folder));
   if (SUCCEEDED(hr) && folder) {
     IEnumShellItems* enumerator = nullptr;
     if (SUCCEEDED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&enumerator))) && enumerator) {
       IShellItem* child = nullptr;
-      while (enumerator->Next(1, &child, nullptr) == S_OK) {
+      while ((hr = enumerator->Next(1, &child, nullptr)) == S_OK && child) {
         std::wstring name;
         std::wstring aumid;
         IShellItem2* item2 = nullptr;
@@ -290,11 +288,17 @@ int wmain(int argc, wchar_t** argv) {
         }
         child->Release();
       }
+      complete = hr == S_FALSE;
       enumerator->Release();
     }
     folder->Release();
   }
-
+  if (!complete) {
+    puts("{\"ok\":false,\"items\":[]}");
+    GdiplusShutdown(token);
+    CoUninitialize();
+    return 1;
+  }
   std::string json = "{\"ok\":true,\"items\":[";
   bool first = true;
   for (const auto& item : items) {

@@ -7,6 +7,11 @@ const { globalShortcut } = require('electron');
  * 设置保存在 settings.featureHotkeys，形如：
  *   { "screenshot:snip": "F1" }
  */
+function normalize(acc) {
+  return String(acc).trim().toLowerCase().split('+').map(k =>
+    ['ctrl', 'cmdorctrl', 'commandorcontrol'].includes(k) ? 'control' : k).sort().join('+');
+}
+
 class FeatureHotkeys {
   constructor({ settings, pluginManager, pluginWindows, hideLauncher, prepareCaptureLauncher, finishCaptureLauncher, notify, getMainHotkey }) {
     this.settings = settings;
@@ -26,9 +31,16 @@ class FeatureHotkeys {
   }
 
   parseKey(key) {
-    const index = String(key || '').indexOf(':');
-    if (index < 0) return [String(key || ''), ''];
-    return [key.slice(0, index), key.slice(index + 1)];
+    const raw = String(key || '');
+    const plugins = Array.isArray(this.pluginManager?.plugins) ? this.pluginManager.plugins : [];
+    const sorted = plugins.slice().sort((a, b) => b.id.length - a.id.length);
+    for (const plugin of sorted) {
+      const prefix = `${plugin.id}:`;
+      if (raw.startsWith(prefix)) return [plugin.id, raw.slice(prefix.length)];
+    }
+    const index = raw.indexOf(':');
+    if (index < 0) return [raw, ''];
+    return [raw.slice(0, index), raw.slice(index + 1)];
   }
 
   feature(pluginId, code) {
@@ -62,11 +74,15 @@ class FeatureHotkeys {
     return { items, errors: this.errors };
   }
 
+  conflicts(acc) {
+    return this.list().items.some(item => item.enabled && normalize(item.accelerator) === normalize(acc));
+  }
+
   registerAll() {
     this.unregisterRegistered();
     this.errors = [];
     const map = this.settings.get('featureHotkeys', {});
-    const mainHotkey = String(this.getMainHotkey() || '').toLowerCase();
+    const mainHotkey = normalize(this.getMainHotkey() || '');
     const used = new Set();
     for (const [key, value] of Object.entries(map)) {
       const accelerator = String(value || '').trim();
@@ -74,11 +90,11 @@ class FeatureHotkeys {
       const [pluginId, code] = this.parseKey(key);
       const found = this.feature(pluginId, code);
       if (!found || !found.plugin.enabled) continue;
-      if (accelerator.toLowerCase() === mainHotkey) {
+      if (normalize(accelerator) === mainHotkey) {
         this.errors.push({ key, error: '与启动器主快捷键冲突' });
         continue;
       }
-      if (used.has(accelerator.toLowerCase())) {
+      if (used.has(normalize(accelerator))) {
         this.errors.push({ key, error: '与其它插件快捷键重复' });
         continue;
       }
@@ -92,7 +108,7 @@ class FeatureHotkeys {
         this.errors.push({ key, error: `快捷键 ${accelerator} 注册失败，可能被其它程序占用` });
         continue;
       }
-      used.add(accelerator.toLowerCase());
+      used.add(normalize(accelerator));
       this.registered.set(accelerator, key);
     }
     return this.list();
@@ -111,12 +127,12 @@ class FeatureHotkeys {
     if (!found) return { ok: false, error: '插件功能不存在' };
     const acc = String(accelerator || '').trim();
     if (!acc) return this.clear(key);
-    if (acc.toLowerCase() === String(this.getMainHotkey() || '').toLowerCase()) {
+    if (normalize(acc) === normalize(this.getMainHotkey() || '')) {
       return { ok: false, error: '不能与启动器主快捷键相同' };
     }
     const map = { ...this.settings.get('featureHotkeys', {}) };
     for (const [otherKey, otherAcc] of Object.entries(map)) {
-      if (otherKey !== key && String(otherAcc || '').toLowerCase() === acc.toLowerCase()) {
+      if (otherKey !== key && normalize(otherAcc || '') === normalize(acc)) {
         return { ok: false, error: '该快捷键已被其它插件功能占用' };
       }
     }

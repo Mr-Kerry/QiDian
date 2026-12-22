@@ -38,7 +38,7 @@ const pushCallbacks = [];
 
 function safeCall(fn, payload) {
   try {
-    return fn(payload);
+    return Promise.resolve(fn(payload)).catch(err => console.error('[plugin]', err));
   } catch (err) {
     console.error('[qidian] 插件回调异常:', err && err.message ? err.message : err);
     return undefined;

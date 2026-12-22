@@ -8,11 +8,11 @@
 
 ![在启点搜索框输入“截图”，下方列出截图 OCR 插件](docs/images/search.png)
 
-[上手使用](#上手使用) · [截图与标注](#截图与标注) · [离线识图](#离线识图) · [插件](#插件) · [从源码运行](#从源码运行)
+[上手使用](#上手使用) · [截图与标注](#截图与标注) · [离线识图](#离线识图) · [插件](#插件) · [从源码运行](#从源码运行) · [更新日志](CHANGELOG.md)
 
 ## 上手使用
 
-[下载安装版](https://github.com/Mr-Kerry/QiDian/releases/download/v1.0.0/QiDian-Setup-1.0.0-x64.exe) · [下载便携版](https://github.com/Mr-Kerry/QiDian/releases/download/v1.0.0/QiDian-Portable-1.0.0-x64.exe) · [版本说明与校验值](https://github.com/Mr-Kerry/QiDian/releases/tag/v1.0.0)
+[下载安装版](https://github.com/Mr-Kerry/QiDian/releases/download/v1.0.1/QiDian-Setup-1.0.1-x64.exe) · [下载便携版](https://github.com/Mr-Kerry/QiDian/releases/download/v1.0.1/QiDian-Portable-1.0.1-x64.exe) · [版本说明与校验值](https://github.com/Mr-Kerry/QiDian/releases/tag/v1.0.1) · [更新日志](CHANGELOG.md)
 
 两个版本均适用于 Windows x64（Intel / AMD）。安装版按向导安装，便携版下载后直接运行。更新前请先从系统托盘退出旧版。程序未做代码签名，Windows 可能提示发布者未知。
 
@@ -110,4 +110,3 @@ npm start
 | [vendor/rapidocr](vendor/rapidocr/) | 离线识别引擎、模型、字典及[引擎许可](vendor/rapidocr/LICENSE) |
 
 应用设置存放在 `%APPDATA%\QiDian`。开发模式从项目的 `plugins/` 加载插件，安装版从 `%APPDATA%\QiDian\plugins` 加载。源码包不包含个人配置、已安装依赖或构建产物目录。
-

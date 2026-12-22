@@ -1,7 +1,7 @@
 {
   "name": "qidian",
   "productName": "QiDian",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "启点 QiDian：极简快捷启动器，兼容启点插件格式（文件夹 / .upx / .zip / .asar）",
   "main": "src/main/main.js",
   "author": "QiDian",
